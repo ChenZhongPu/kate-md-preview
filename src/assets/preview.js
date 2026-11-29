@@ -438,6 +438,7 @@
   // --- Live reload via SSE ---
   if (eventsUrl && fragmentUrl) {
     const es = new EventSource(eventsUrl);
+    let expired = false;
 
     es.addEventListener("open", () => {
       dot.classList.remove("disconnected");
@@ -445,17 +446,32 @@
     });
 
     es.addEventListener("error", () => {
+      if (expired) return;
       dot.classList.add("disconnected");
       dot.title = "Reconnecting...";
     });
 
+    es.addEventListener("session-expired", () => {
+      expired = true;
+      es.close();
+      dot.classList.add("disconnected");
+      dot.title = "Preview expired";
+      document.getElementById("kmp-session-expired").hidden = false;
+      if (trustBtn && trustMenu) {
+        setTrustMenuOpen(false);
+        trustBtn.disabled = true;
+      }
+    });
+
     es.addEventListener("update", async () => {
+      if (expired) return;
       const scrollY = window.scrollY;
       const openDetails = Array.from(article.querySelectorAll("details")).map((d) => d.open);
       try {
         const resp = await fetch(fragmentUrl, { cache: "no-store" });
         if (!resp.ok) return;
         const data = await resp.json();
+        if (expired) return;
         if (data.securityLevel !== securityLevel) {
           window.location.reload();
           return;

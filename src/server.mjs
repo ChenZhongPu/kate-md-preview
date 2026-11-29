@@ -15,11 +15,13 @@ const pkg = require("../package.json");
 const ASSETS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "assets");
 
 // Bump when a daemon from the same package version must no longer serve this CLI.
-export const DAEMON_PROTOCOL_VERSION = 2;
+export const DAEMON_PROTOCOL_VERSION = 3;
 
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const MAX_OPEN_BODY_BYTES = 64 * 1024;
 const MAX_TRUST_BODY_BYTES = 4 * 1024;
+const SESSION_EXPIRED_MESSAGE = "The preview file or folder changed. Reopen the Markdown file to start a new preview.";
+const SESSION_EXPIRED_EVENT = "event: session-expired\ndata: {}\n\n";
 
 export function getStateFilePath({ env = process.env, platform = process.platform } = {}) {
   if (env.XDG_RUNTIME_DIR) {
@@ -110,11 +112,16 @@ export function getDefaultRestrictedDirs({
 function resolveSessionScope(realFile, restrictedDirs) {
   const fsRoot = path.parse(realFile).root;
   const parentDir = path.dirname(realFile);
+  const restrictedIdentities = new Set([...restrictedDirs].map(getPathIdentity).filter(Boolean));
+
+  function isRestricted(dir) {
+    return dir === fsRoot || restrictedDirs.has(dir) || restrictedIdentities.has(getPathIdentity(dir));
+  }
 
   let cur = parentDir;
   for (let i = 0; i < 20; i++) {
     // Never climb into or accept filesystem root, $HOME, /tmp, or shared drop folders as a repo root
-    if (cur === fsRoot || restrictedDirs.has(cur)) {
+    if (isRestricted(cur)) {
       break;
     }
     if (fs.existsSync(path.join(cur, ".git"))) {
@@ -123,12 +130,26 @@ function resolveSessionScope(realFile, restrictedDirs) {
     cur = path.dirname(cur);
   }
 
-  if (parentDir === fsRoot || restrictedDirs.has(parentDir)) {
+  if (isRestricted(parentDir)) {
     // Shared/top-level directory without a dedicated repo: lock session & trust to this single file
     return { rootDir: parentDir, trustTarget: realFile, singleFile: realFile };
   }
 
   return { rootDir: parentDir, trustTarget: parentDir, singleFile: null };
+}
+
+function pathComponents(absPath) {
+  return absPath.slice(path.parse(absPath).root.length).split(path.sep).filter(Boolean);
+}
+
+function relativeToSessionRoot(realTarget, session) {
+  const components = pathComponents(realTarget);
+  if (components.length < session.rootDepth) return null;
+  const root = path.parse(realTarget).root;
+  const ancestor = path.join(root, ...components.slice(0, session.rootDepth));
+  return getPathIdentity(ancestor) === session.rootIdentity
+    ? components.slice(session.rootDepth).join(path.sep)
+    : null;
 }
 
 function escapeHtml(str) {
@@ -446,6 +467,16 @@ function buildPageHtml({
     }
 
     .status-dot.disconnected { background: #d29922; }
+
+    .session-expired {
+      margin: 10px 16px;
+      padding: 8px 12px;
+      border: 1px solid var(--trust-warn-border);
+      border-radius: 6px;
+      background: var(--trust-warn-bg);
+      color: var(--page-fg);
+      font-size: 13px;
+    }
 
     .filepath {
       overflow: hidden;
@@ -1058,6 +1089,7 @@ function buildPageHtml({
       </div>
     </div>
   </header>
+  <p id="kmp-session-expired" class="session-expired" role="status" hidden>${SESSION_EXPIRED_MESSAGE}</p>
   <div id="page-layout" class="page-layout">
     <main class="container">
       <article id="markdown-body" class="markdown-body">${renderedHtml}</article>
@@ -1163,6 +1195,7 @@ export function startServer({
       sessionsById.set(id, {
         rootDir,
         rootIdentity,
+        rootDepth: pathComponents(rootDir).length,
         trustTarget,
         trustIdentity,
         singleFile,
@@ -1208,8 +1241,8 @@ export function startServer({
     } catch {
       return null;
     }
-    const realRel = path.relative(session.rootDir, realTarget);
-    if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
+    const realRel = relativeToSessionRoot(realTarget, session);
+    if (realRel === null) {
       return { blocked: true, reason: "symlink" };
     }
     if (isSensitiveRelPath(realRel)) {
@@ -1241,6 +1274,7 @@ export function startServer({
         opened.dev !== current.dev ||
         opened.ino !== current.ino ||
         fs.realpathSync(absPath) !== absPath ||
+        relativeToSessionRoot(absPath, session) === null ||
         !isSessionCurrent(session)
       ) {
         throw new Error("Preview file or scope changed.");
@@ -1607,7 +1641,8 @@ export function startServer({
         res.end();
         return;
       }
-      if (resolved.blocked || !isMarkdownFile(resolved.absPath)) {
+      const expired = resolved.reason === "scope-changed";
+      if (!expired && (resolved.blocked || !isMarkdownFile(resolved.absPath))) {
         res.writeHead(403, BASE_SECURITY_HEADERS);
         res.end();
         return;
@@ -1619,6 +1654,10 @@ export function startServer({
         "Cache-Control": "no-cache",
         Connection: "keep-alive",
       });
+      if (expired) {
+        res.end(SESSION_EXPIRED_EVENT);
+        return;
+      }
       res.write(": connected\n\n");
 
       const unsubscribe = subscribeFileWatch(sessionId, resolved, res);
@@ -1627,7 +1666,7 @@ export function startServer({
       let lastPing = Date.now();
       const syncSession = () => {
         if (!isSessionCurrent(resolved.session)) {
-          res.end();
+          res.end(SESSION_EXPIRED_EVENT);
           return;
         }
         const current = getSessionSecurityLevel(resolved.session);
@@ -1668,7 +1707,7 @@ export function startServer({
       }
       if (resolved.blocked) {
         res.writeHead(403, { ...BASE_SECURITY_HEADERS, "Content-Type": "text/plain; charset=utf-8" });
-        res.end("Forbidden");
+        res.end(resolved.reason === "scope-changed" ? SESSION_EXPIRED_MESSAGE : "Forbidden");
         return;
       }
 

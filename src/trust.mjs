@@ -4,6 +4,8 @@ import path from "node:path";
 import os from "node:os";
 import { isPreviewSecurityLevel, PREVIEW_SECURITY } from "./preview-security.mjs";
 
+const LEGACY_RECORD_NAME = /^[0-9a-f]{64}\.json$/;
+
 export function getTrustFilePath({
   platform = process.platform,
   env = process.env,
@@ -79,15 +81,38 @@ export function createTrustStore({ filePath = getTrustFilePath(), persist = true
   const storeDir = persist && filePath ? `${filePath}.d` : null;
   const memory = new Map();
 
-  function recordName(canonicalPath) {
-    return `${crypto.createHash("sha256").update(canonicalPath).digest("hex")}.json`;
+  function recordHash(value) {
+    return crypto.createHash("sha256").update(value).digest("hex");
+  }
+
+  function recordName(identity) {
+    return `id-${recordHash(identity)}.json`;
   }
 
   function readRecord(name) {
     try {
       return JSON.parse(fs.readFileSync(path.join(storeDir, name), "utf8"));
+    } catch (err) {
+      return err.code === "ENOENT" ? undefined : null;
+    }
+  }
+
+  function recordNames() {
+    try {
+      return fs.readdirSync(storeDir);
     } catch {
-      return null;
+      return [];
+    }
+  }
+
+  function* legacyRecords(identity) {
+    for (const name of recordNames()) {
+      if (!LEGACY_RECORD_NAME.test(name)) continue;
+      const record = readRecord(name);
+      if (record?.identity === identity && typeof record.path === "string" &&
+          name === `${recordHash(record.path)}.json`) {
+        yield record;
+      }
     }
   }
 
@@ -104,10 +129,23 @@ export function createTrustStore({ filePath = getTrustFilePath(), persist = true
     if (!identity || (expectedIdentity !== undefined && identity !== expectedIdentity)) {
       return PREVIEW_SECURITY.DEFAULT;
     }
-    const record = storeDir ? readRecord(recordName(canonical)) : memory.get(canonical);
-    return record?.path === canonical && record.identity === identity
-      ? recordLevel(record)
-      : PREVIEW_SECURITY.DEFAULT;
+    const record = storeDir ? readRecord(recordName(identity)) : memory.get(identity);
+    if (record !== undefined || !storeDir) {
+      return record?.identity === identity && typeof record.path === "string" &&
+        getPathIdentity(record.path) === identity
+        ? recordLevel(record)
+        : PREVIEW_SECURITY.DEFAULT;
+    }
+
+    let level;
+    for (const legacy of legacyRecords(identity)) {
+      if (getPathIdentity(legacy.path) !== identity) continue;
+      const savedLevel = recordLevel(legacy);
+      // Aliases may have had different grants. Use their most restrictive level.
+      if (savedLevel === PREVIEW_SECURITY.DEFAULT) return savedLevel;
+      if (level === undefined || savedLevel === PREVIEW_SECURITY.HTTPS) level = savedLevel;
+    }
+    return level ?? PREVIEW_SECURITY.DEFAULT;
   }
 
   function setSecurityLevel(targetPath, level, expectedIdentity) {
@@ -118,15 +156,19 @@ export function createTrustStore({ filePath = getTrustFilePath(), persist = true
     if ((trusted && !identity) || (expectedIdentity !== undefined && identity !== expectedIdentity)) {
       throw new Error("Trust target changed or is unavailable. Reopen the preview to change security settings.");
     }
+    if (!identity) return level;
+
     const record = { path: canonical, identity, level };
     if (!storeDir) {
-      if (trusted) memory.set(canonical, record);
-      else memory.delete(canonical);
+      if (trusted) memory.set(identity, record);
+      else memory.delete(identity);
       return level;
     }
 
-    const recordPath = path.join(storeDir, recordName(canonical));
-    if (trusted) {
+    const recordPath = path.join(storeDir, recordName(identity));
+    // A default record takes precedence over old path grants, including ones
+    // temporarily unreadable during revocation.
+    if (trusted || recordNames().some((name) => LEGACY_RECORD_NAME.test(name))) {
       writeFileAtomic0600(recordPath, `${JSON.stringify(record)}\n`);
     } else {
       try {
@@ -150,33 +192,18 @@ export function createTrustStore({ filePath = getTrustFilePath(), persist = true
       return setSecurityLevel(targetPath, level, expectedIdentity) !== PREVIEW_SECURITY.DEFAULT;
     },
     list() {
-      let records = memory;
-      if (storeDir) {
-        let names;
-        try {
-          names = fs.readdirSync(storeDir);
-        } catch {
-          return [];
-        }
-        records = new Map();
-        for (const name of names) {
-          if (!/^[0-9a-f]{64}\.json$/.test(name)) continue;
-          const record = readRecord(name);
-          if (
-            typeof record?.path === "string" &&
-            typeof record.identity === "string" &&
-            recordName(record.path) === name
-          ) {
-            records.set(record.path, record);
-          }
+      const records = storeDir
+        ? recordNames().filter((name) => /^(?:id-)?[0-9a-f]{64}\.json$/.test(name)).map(readRecord)
+        : memory.values();
+      const paths = new Map();
+      for (const record of records) {
+        if (typeof record?.path !== "string" || typeof record.identity !== "string" ||
+            paths.has(record.identity)) continue;
+        if (getSecurityLevel(record.path, record.identity) !== PREVIEW_SECURITY.DEFAULT) {
+          paths.set(record.identity, record.path);
         }
       }
-      return [...records]
-        .filter(([canonical, record]) =>
-          recordLevel(record) !== PREVIEW_SECURITY.DEFAULT && getPathIdentity(canonical) === record.identity
-        )
-        .map(([canonical]) => canonical)
-        .sort();
+      return [...paths.values()].sort();
     },
   };
 }

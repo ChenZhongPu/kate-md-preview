@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -1326,7 +1327,8 @@ test("security: local HTTP applies only to loopback image URLs and picture sourc
     "![Loopback](http://127.0.0.1:9000/a.png)",
     "![LAN](http://192.168.0.25:9000/b.png)",
     '<img src="http://localhost.example.test/c.png" alt="Public">',
-    '<picture><source srcset="http://localhost:9000/d.png 1x, http://public.example.test/e.png 2x"><img src="fallback.png" referrerpolicy="unsafe-url"></picture>',
+    '<picture><source srcset="http://localhost:9000/d,wide.png 1x, http://public.example.test/e.png 2x"><img src="fallback.png" referrerpolicy="unsafe-url"></picture>',
+    '<picture><source srcset="data:image/png;base64,AAAA 320w"><img src="fallback.png"></picture>',
   ].join("\n\n");
   const https = renderMarkdown(markdown, { allowRemoteImages: true });
   assert.doesNotMatch(https.html, /(?:src|srcset)="http:/);
@@ -1334,7 +1336,8 @@ test("security: local HTTP applies only to loopback image URLs and picture sourc
 
   const localHttp = renderMarkdown(markdown, { securityLevel: PREVIEW_SECURITY.LOCAL_HTTP });
   assert.match(localHttp.html, /src="http:\/\/127\.0\.0\.1:9000\/a\.png"/);
-  assert.match(localHttp.html, /srcset="http:\/\/localhost:9000\/d\.png 1x"/);
+  assert.match(localHttp.html, /srcset="http:\/\/localhost:9000\/d,wide\.png 1x"/);
+  assert.match(localHttp.html, /srcset="data:image\/png;base64,AAAA 320w"/);
   assert.match(localHttp.html, /src="fallback\.png" referrerpolicy="no-referrer"/);
   assert.doesNotMatch(localHttp.html, /192\.168\.0\.25|localhost\.example\.test|public\.example\.test/);
   assert.equal(localHttp.blockedRemoteImages, 3);
@@ -1415,7 +1418,7 @@ test("security: preview presets persist by workspace, update open tabs, and hono
 
     // Trust persists to disk (0600 on POSIX) and survives reload
     const [recordName, ...others] = fs.readdirSync(recordsDir);
-    assert.match(recordName, /^[0-9a-f]{64}\.json$/);
+    assert.match(recordName, /^id-[0-9a-f]{64}\.json$/);
     assert.deepEqual(others, []);
     const recordPath = path.join(recordsDir, recordName);
     if (process.platform !== "win32") {
@@ -1424,7 +1427,9 @@ test("security: preview presets persist by workspace, update open tabs, and hono
     const reloadedStore = createTrustStore({ filePath: trustFile, persist: true });
     const legacyRecord = JSON.parse(fs.readFileSync(recordPath, "utf8"));
     delete legacyRecord.level;
-    fs.writeFileSync(recordPath, JSON.stringify(legacyRecord));
+    const legacyName = `${crypto.createHash("sha256").update(legacyRecord.path).digest("hex")}.json`;
+    fs.renameSync(recordPath, path.join(recordsDir, legacyName));
+    fs.writeFileSync(path.join(recordsDir, legacyName), JSON.stringify(legacyRecord));
     assert.equal(reloadedStore.getSecurityLevel(repoDir), PREVIEW_SECURITY.HTTPS);
 
     // Reloading preview allows HTTPS images with no-referrer, while still blocking HTTP & scripts
@@ -1532,7 +1537,7 @@ test("security: preview presets persist by workspace, update open tabs, and hono
     if (process.platform !== "win32") {
       assert.equal(fs.statSync(recordPath).mode & 0o777, 0o600);
     }
-    assert.deepEqual(fs.readdirSync(recordsDir), [recordName]);
+    assert.deepEqual(new Set(fs.readdirSync(recordsDir)), new Set([recordName, legacyName]));
 
     // A change from another store reaches the open preview even when both levels allow HTTPS.
     const fragmentQuery = `session=${sessionId}&file=docs/guide.md`;
@@ -1602,6 +1607,56 @@ test("trust store observes revocations and preserves independent writes across p
   assert.deepEqual(first.list(), [fs.realpathSync(added)]);
 });
 
+test("authorization follows aliases of the same object and revocation suppresses old path records", (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kate-md-trust-alias-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const filePath = path.join(tmpDir, "trusted.json");
+  const original = path.join(tmpDir, "README.md");
+  const alias = path.join(tmpDir, "alias.md");
+  fs.writeFileSync(original, "# Docs");
+  fs.linkSync(original, alias);
+  const writer = createTrustStore({ filePath });
+  const reader = createTrustStore({ filePath });
+  writer.setSecurityLevel(original, PREVIEW_SECURITY.HTTPS);
+  assert.equal(reader.getSecurityLevel(alias), PREVIEW_SECURITY.HTTPS);
+  writer.setSecurityLevel(alias, PREVIEW_SECURITY.LOCAL_HTTP);
+  assert.equal(reader.getSecurityLevel(original), PREVIEW_SECURITY.LOCAL_HTTP);
+  const recordsDir = `${filePath}.d`;
+  const [name] = fs.readdirSync(recordsDir);
+  assert.equal(fs.readdirSync(recordsDir).length, 1);
+  const record = JSON.parse(fs.readFileSync(path.join(recordsDir, name), "utf8"));
+  const legacyName = `${crypto.createHash("sha256").update(record.path).digest("hex")}.json`;
+  fs.renameSync(path.join(recordsDir, name), path.join(recordsDir, legacyName));
+  assert.equal(reader.getSecurityLevel(original), PREVIEW_SECURITY.LOCAL_HTTP);
+  writer.setSecurityLevel(original, PREVIEW_SECURITY.DEFAULT);
+  assert.equal(reader.getSecurityLevel(alias), PREVIEW_SECURITY.DEFAULT);
+  assert.deepEqual(reader.list(), []);
+});
+
+test("restricted folders match alternate path casing on a case-insensitive volume", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kate-md-case-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const downloads = path.join(tmpDir, "Downloads");
+  const alias = path.join(tmpDir, "DOWNLOADS");
+  fs.mkdirSync(downloads);
+  if (!fs.existsSync(alias)) {
+    t.skip("temporary volume is case-sensitive");
+    return;
+  }
+
+  fs.writeFileSync(path.join(downloads, "README.md"), "# Docs");
+  fs.writeFileSync(path.join(downloads, "other.md"), "# Other");
+  const instance = await startServer({ writeState: false, idleTimeoutMs: 0, restrictedDirs: [downloads] });
+  t.after(() => new Promise((resolve) => instance.server.close(resolve)));
+  const url = instance.openFile(path.join(alias, "README.md"));
+  const page = await fetch(url);
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /class="trust-scope">File /);
+  const other = await fetch(new URL("other.md", url));
+  assert.equal(other.status, 403);
+  await other.text();
+});
+
 test("preview sessions and trust records stay bound to the original filesystem objects", async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kate-md-identity-"));
   const root = path.join(tmpDir, "repo");
@@ -1648,12 +1703,14 @@ test("preview sessions and trust records stay bound to the original filesystem o
     oldUrl,
     new URL("image.png", oldUrl),
     new URL(`/api/fragment?session=${oldId}&file=README.md`, oldUrl),
-    new URL(`/api/events?session=${oldId}&file=README.md`, oldUrl),
   ]) {
     const response = await fetch(url);
     assert.equal(response.status, 403);
     await response.text();
   }
+  const expiredEvents = await fetch(new URL(`/api/events?session=${oldId}&file=README.md`, oldUrl));
+  assert.equal(expiredEvents.status, 200);
+  assert.equal(await expiredEvents.text(), "event: session-expired\ndata: {}\n\n");
   const staleGrant = await fetch(new URL("/api/trust", oldUrl), {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Preview-Csrf": instance.csrfToken },
@@ -1742,10 +1799,18 @@ test("security: shared drop folders lock to single-file scope/trust and rogue ~/
     assert.match(otherResp.headers.get("content-security-policy") || "", /img-src 'self' data:/);
     assert.match(await otherResp.text(), /data-trusted="false"/);
 
-    fs.renameSync(dlUntrusted, path.join(fakeDownloads, "original.md"));
-    fs.writeFileSync(dlUntrusted, "# Replacement\n\n![image](https://example.test/image.png)\n");
+    const events = await fetch(`${dlOrigin}/api/events?session=${dlSessionId}&file=untrusted.md`, {
+      signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(events.status, 200);
+    const temporaryFile = path.join(fakeDownloads, "save.md");
+    fs.writeFileSync(temporaryFile, "# Replacement\n\n![image](https://example.test/image.png)\n");
+    fs.renameSync(temporaryFile, dlUntrusted);
+    assert.match(await events.text(), /event: session-expired/);
     assert.equal(trustStore.isTrusted(dlUntrusted), false);
-    assert.equal((await fetch(dlUrl)).status, 403);
+    const expired = await fetch(dlUrl);
+    assert.equal(expired.status, 403);
+    assert.match(await expired.text(), /Reopen the Markdown file/);
     const replacementUrl = instance.openFile(dlUntrusted);
     assert.notEqual(replacementUrl, dlUrl);
     const replacementPage = await fetch(replacementUrl);
@@ -1757,10 +1822,12 @@ test("security: shared drop folders lock to single-file scope/trust and rogue ~/
   }
 });
 
-test("security: preview menu stays hidden on local documents and saves the selected preset", async () => {
+test("security: preview menu saves presets and the page reports expired sessions", async () => {
   const previewSrc = fs.readFileSync(path.resolve(__dirname, "../src/assets/preview.js"), "utf8");
 
-  function runPreview({ securityLevel = "default", remoteImages = 0, blockedImages = 0, offlineForced = false } = {}) {
+  function runPreview({
+    securityLevel = "default", remoteImages = 0, blockedImages = 0, offlineForced = false, live = false,
+  } = {}) {
     function makeEl() {
       const attrs = new Map();
       const listeners = new Map();
@@ -1786,6 +1853,8 @@ test("security: preview menu stays hidden on local documents and saves the selec
 
     const trustBtn = makeEl();
     const trustMenu = makeEl();
+    const statusDot = makeEl();
+    const expiredNotice = makeEl();
     const options = Object.values(PREVIEW_SECURITY).map((level) => {
       const option = makeEl();
       option.dataset.securityLevel = level;
@@ -1794,7 +1863,9 @@ test("security: preview menu stays hidden on local documents and saves the selec
     trustMenu.querySelectorAll = () => options;
 
     const topbar = makeEl();
-    topbar.querySelector = (sel) => ({ "#trust-btn": trustBtn, "#trust-menu": trustMenu }[sel] ?? null);
+    topbar.querySelector = (sel) => ({
+      "#trust-btn": trustBtn, "#trust-menu": trustMenu, "#status-dot": statusDot,
+    }[sel] ?? null);
 
     const article = makeEl();
     const pageLayout = makeEl();
@@ -1804,8 +1875,8 @@ test("security: preview menu stays hidden on local documents and saves the selec
     const docEl = makeEl();
     const body = {
       dataset: {
-        fragmentUrl: "",
-        eventsUrl: "",
+        fragmentUrl: live ? "/api/fragment" : "",
+        eventsUrl: live ? "/api/events" : "",
         sessionId: "abc123",
         securityLevel,
         remoteImages: String(remoteImages),
@@ -1824,6 +1895,7 @@ test("security: preview menu stays hidden on local documents and saves the selec
       },
       getElementById(id) {
         if (id === "page-layout") return pageLayout;
+        if (id === "kmp-session-expired") return expiredNotice;
         if (id.startsWith("gh-css") || id.startsWith("hljs-css")) return cssEl;
         return null;
       },
@@ -1831,6 +1903,8 @@ test("security: preview menu stays hidden on local documents and saves the selec
     };
 
     const requests = [];
+    const events = new Map();
+    let streamClosed = false;
     const window = {
       innerWidth: 1400,
       innerHeight: 900,
@@ -1843,6 +1917,10 @@ test("security: preview menu stays hidden on local documents and saves the selec
     runInNewContext(previewSrc, {
       document,
       window,
+      EventSource: class {
+        addEventListener(type, listener) { events.set(type, listener); }
+        close() { streamClosed = true; }
+      },
       async fetch(url, init) {
         requests.push({ url, init });
         return { ok: true };
@@ -1852,7 +1930,7 @@ test("security: preview menu stays hidden on local documents and saves the selec
       history: { replaceState() {} },
     });
 
-    return { trustBtn, trustMenu, options, requests, window };
+    return { trustBtn, trustMenu, options, requests, window, events, statusDot, expiredNotice, isStreamClosed: () => streamClosed };
   }
 
   assert.equal(runPreview().trustBtn.hidden, true);
@@ -1883,4 +1961,14 @@ test("security: preview menu stays hidden on local documents and saves the selec
   assert.equal(offline.trustBtn.dataset.state, "offline");
   offline.trustBtn.click();
   assert.equal(offline.trustMenu.hidden, true);
+
+  const expired = runPreview({ blockedImages: 1, live: true });
+  expired.trustBtn.click();
+  expired.events.get("session-expired")();
+  expired.events.get("error")();
+  assert.equal(expired.statusDot.title, "Preview expired");
+  assert.equal(expired.expiredNotice.hidden, false);
+  assert.equal(expired.isStreamClosed(), true);
+  assert.equal(expired.trustMenu.hidden, true);
+  assert.equal(expired.trustBtn.disabled, true);
 });

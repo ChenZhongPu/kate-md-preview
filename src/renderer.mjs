@@ -5,6 +5,7 @@ import taskLists from "markdown-it-task-lists";
 import hljs from "highlight.js";
 import katex from "katex";
 import sanitizeHtml from "sanitize-html";
+import parseSrcset from "parse-srcset";
 import { render as peleRender } from "pele";
 import { LOOPBACK_IMAGE_HOSTS, PREVIEW_SECURITY } from "./preview-security.mjs";
 
@@ -491,6 +492,7 @@ function sanitizeRenderedHtml(rawHtml, { slotNonce, securityLevel }) {
     allowedSchemes: ["http", "https", "mailto"],
     allowedSchemesByTag: {
       img: allowLocalHttp ? ["http", "https", "data"] : ["https", "data"],
+      source: allowLocalHttp ? ["http", "https", "data"] : ["https", "data"],
     },
     allowProtocolRelative: false,
     disallowedTagsMode: "discard",
@@ -560,21 +562,17 @@ function sanitizeRenderedHtml(rawHtml, { slotNonce, securityLevel }) {
         delete next["data-kmp-rm"];
         delete next["data-kmp-blk"];
         if (next.srcset) {
-          const candidates = next.srcset.split(",").map((s) => s.trim()).filter(Boolean);
           const safe = [];
           let srcRemote = 0;
           let srcBlocked = 0;
-          for (const entry of candidates) {
-            const [urlPart, ...rest] = entry.split(/\s+/);
-            const info = classifyImageSrc(urlPart);
-            if (info.kind === "remote-https" || info.kind === "local-http") {
-              srcRemote++;
-              if (isAllowedNetworkImage(info.kind)) safe.push([info.value, ...rest].join(" "));
-              else srcBlocked++;
-            } else if (info.kind === "remote-insecure") {
+          for (const { url, w, h, d } of parseSrcset(next.srcset)) {
+            const info = classifyImageSrc(url);
+            const selectable = info.kind === "remote-https" || info.kind === "local-http";
+            if (selectable) srcRemote++;
+            if (info.kind === "remote-insecure" || (selectable && !isAllowedNetworkImage(info.kind))) {
               srcBlocked++;
-            } else if (info.kind === "local" || info.kind === "data-safe") {
-              safe.push(entry);
+            } else if (info.value) {
+              safe.push(info.value + (w ? ` ${w}w` : "") + (h ? ` ${h}h` : "") + (d ? ` ${d}x` : ""));
             }
           }
           if (safe.length > 0) next.srcset = safe.join(", ");
