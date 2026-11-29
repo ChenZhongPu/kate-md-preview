@@ -12,8 +12,8 @@ Originally built as a non-invasive upgrade for KDE Kate's Markdown preview, the 
 
 ## Features
 
-- **Secure by default (VS Code–style Workspace Trust)**: Sanitizes raw HTML with a strict GitHub-compatible allowlist, enforces a zero-inline-script Content-Security-Policy, and blocks remote images by default to prevent tracking pixels or IP leaks. On normal local documents the topbar stays completely clean; when remote HTTPS images are present, a subtle shield button lets you trust the folder/repository (or single file in shared directories like `~/Downloads`) with one click while scripts and insecure `http:` images stay permanently blocked.
-- **GitHub-accurate rendering**: Uses `markdown-it` + `github-markdown-css` + `highlight.js` with sanitized support for common HTML layouts (`<div align="center">`, `<details>/<summary>`), remote HTTPS badges (in trusted folders), task lists, tables, and GitHub-compatible heading anchors.
+- **Secure by default** — Sanitizes raw HTML, enforces a strict Content Security Policy, and blocks remote images by default. The shield in the preview opens three security presets for documents with network images, including an option for local HTTP development servers.
+- **GitHub-accurate rendering**: Uses `markdown-it` + `github-markdown-css` + `highlight.js` with sanitized support for common HTML layouts (`<div align="center">`, `<details>/<summary>`), remote HTTPS badges when enabled, task lists, tables, and GitHub-compatible heading anchors.
 - **GitHub Alerts**: Supports `> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, and `> [!CAUTION]`.
 - **Mermaid diagrams via [`pele`](https://github.com/obsidianmd/pele)**: Renders ` ```mermaid ` blocks server-side to crisp, themeable SVG with graceful error fallback while editing.
 - **Math formulas via KaTeX**: Supports inline `$...$`, display `$$...$$`, and ` ```math ` fenced blocks, with KaTeX stylesheets and fonts served locally (no CDN required).
@@ -52,7 +52,7 @@ npx kate-md-preview README.md
 npm update -g kate-md-preview
 ```
 
-The CLI automatically restarts any older background preview daemon when the package version changes. Only re-run `install-menu` (or `install-kate`) if a release updates launcher wrappers/icons or if you move your Node.js installation path.
+The CLI reuses a background preview daemon only when both the package version and the daemon protocol version match. It starts a compatible daemon automatically when needed. Only re-run `install-menu` (or `install-kate`) if a release updates launcher wrappers/icons or if you move your Node.js installation path.
 
 ### From source
 
@@ -106,10 +106,10 @@ md-preview --app=safari README.md
 # Run in the foreground (stops on Ctrl+C)
 md-preview --foreground README.md
 
-# Trust this file's repository/folder to allow HTTPS remote images (badges, etc.)
+# Set this preview's workspace to Allow HTTPS (for badges, etc.)
 md-preview --trust README.md
 
-# Force offline mode (block all remote images for this session, even in trusted folders)
+# Force Default Protection for this preview session
 md-preview --offline README.md
 
 # Print the preview URL without opening a browser
@@ -177,7 +177,8 @@ Both `install-kate` and `uninstall-kate` support `--dry-run` and are idempotent 
 
 - **XSS & HTML sanitization + strict CSP**: Rendered Markdown passes through a strict GitHub-compatible `sanitize-html` allowlist (stripping `<script>`, `<iframe>`, `<object>`, `<style>`, event handlers, arbitrary inline `style`, and unsafe URL schemes like `javascript:`, `vbscript:`, `data:text/html`, and `file:`). Preview pages contain zero inline `<script>` tags and ship with a strict `Content-Security-Policy` (`script-src 'self'`, `object-src 'none'`, `frame-src 'none'`, `frame-ancestors 'none'`, `base-uri 'none'`, `form-action 'none'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Cross-Origin-Resource-Policy: same-origin`.
 - **Safe Mermaid & KaTeX rendering**: Server-side `pele` Mermaid diagrams run with `links: false` and `images: false` plus SVG defense-in-depth stripping; KaTeX runs with `trust: false` and expansion/size limits; internal renderer slots use per-render random nonces to prevent slot forgery.
-- **Remote resource privacy & Workspace Trust**: Remote images are blocked by default (`img-src 'self' data:` and remote `src` replaced with placeholders). The topbar **Trust** button stays hidden on normal local documents and only appears when remote HTTPS images are detected. Clicking **Trust** (or passing `--trust`) persistently records the enclosing repository/folder—or only that single file inside shared drop directories like `~/Downloads` or `/tmp`—in a user-private `trusted.json` (`0600`, written atomically) and relaxes `img-src` to `'self' https: data:` with `Referrer-Policy: no-referrer`, while embedded scripts and plain `http:` images remain permanently blocked. Revoke trust anytime from the topbar, or force an isolated offline session with `--offline`.
+- **Preview security** — The topbar shield opens a menu for documents with network images and shows the active preset and its path. **Default Protection** loads images served by the preview and safe embedded images. **Allow HTTPS** also loads remote HTTPS images. **Allow Local HTTP** additionally permits HTTP images from `localhost` and `127.0.0.1`. Other HTTP image URLs are blocked in every preset. Network images use `Referrer-Policy: no-referrer`. Use `--trust` to select **Allow HTTPS**, or `--offline` to force **Default Protection** for the current session.
+- **Scope and trust identity** — Settings apply to the enclosing repository or folder, or to the single file in a shared directory like `~/Downloads` or `/tmp`. Each grant is stored atomically in its own private record (`0600`) under `trusted.json.d/`. Connected tabs refresh when the preset changes. If the original root directory or scoped single file is replaced, reopen the document to set its security level. Existing identity-bound grants carry over as **Allow HTTPS**. Grants in the previous path-only `trusted.json` require fresh approval.
 - **Local file access boundary**: Session file resolution verifies canonical paths via `fs.realpathSync` (blocking symlink escapes and path traversal), never climbs into `$HOME`, `/`, or `/tmp` for `.git`, locks loose files in shared directories (`~/Downloads`, `~/Desktop`, `/tmp`, `$HOME`) to single-file scope, denies hidden dotfiles/dot-directories (except `.github`) and credential/key files, restricts non-Markdown static serving to a safe media allowlist (blocking `.html`, `.js`, `.json`, and source files), sandboxes static `.svg` files with `Content-Security-Policy: default-src 'none'; sandbox`, and limits `/api/fragment` and `/api/events` to Markdown files.
 - **Localhost & cross-origin isolation**: Binds strictly to `127.0.0.1` on an ephemeral port, validates the `Host` header against the bound loopback address (DNS Rebinding protection), enforces same-origin (`Sec-Fetch-Site` / `Origin`) checks on internal endpoints, protects `POST /api/open` with a per-process random token stored in a user-private state file (`$XDG_RUNTIME_DIR/kate-md-preview.json` on Linux or the user cache directory with `0600` permissions), protects `POST /api/trust` with a per-process CSRF token, enforces request body limits, and exits automatically after 30 minutes of inactivity with zero connected preview tabs.
 - **Local-only runtime assets**: All stylesheets, highlight themes, scripts, and KaTeX fonts are served locally from `node_modules`—no external CDN requests are ever made.

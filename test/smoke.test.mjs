@@ -4,12 +4,15 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { runInNewContext } from "node:vm";
 import { renderMarkdown } from "../src/renderer.mjs";
-import { startServer } from "../src/server.mjs";
+import { DAEMON_PROTOCOL_VERSION, getStateFilePath, startServer } from "../src/server.mjs";
 import { createTrustStore } from "../src/trust.mjs";
+import { PREVIEW_SECURITY } from "../src/preview-security.mjs";
 import { installKateTools, uninstallKateTools } from "../src/kate.mjs";
 import {
   buildWindowsLauncherCSharp,
@@ -31,6 +34,7 @@ import { createFormatter, supportsColor, supportsUnicode } from "../src/terminal
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = path.resolve(__dirname, "../bin/cli.mjs");
+const execFileAsync = promisify(execFile);
 
 test("renderer supports GitHub HTML centering, alerts, details, math, and pele Mermaid", () => {
   const md = [
@@ -311,6 +315,55 @@ test("CLI starts and stops an isolated daemon from an install path with spaces",
     fs.rmSync(tmpRuntime, { recursive: true, force: true });
     fs.rmSync(tmpDocDir, { recursive: true, force: true });
   }
+});
+
+test("CLI replaces a same-version daemon without a compatible protocol before opening an offline preview", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kate-md-protocol-"));
+  const env = { ...process.env, XDG_RUNTIME_DIR: tmpDir };
+  const stateFile = getStateFilePath({ env });
+  const openLog = path.join(tmpDir, "old-open");
+  const mdFile = path.join(tmpDir, "README.md");
+  fs.writeFileSync(mdFile, "# Protocol check\n\n![image](https://example.test/image.png)\n");
+  const { version } = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  const oldDaemon = spawn(process.execPath, ["--input-type=module", "-e", `
+    import http from "node:http";
+    import fs from "node:fs";
+    const [stateFile, version, openLog] = process.argv.slice(1);
+    const server = http.createServer((req, res) => {
+      if (req.url === "/health") {
+        res.end(JSON.stringify({ ok: true, version, pid: process.pid }));
+      } else {
+        fs.writeFileSync(openLog, req.url);
+        res.writeHead(400).end();
+      }
+    });
+    server.listen(0, "127.0.0.1", () => {
+      fs.writeFileSync(stateFile, JSON.stringify({
+        pid: process.pid, port: server.address().port, token: "old-token",
+      }));
+      console.log("ready");
+    });
+  `, stateFile, version, openLog], { stdio: ["ignore", "pipe", "inherit"] });
+  t.after(async () => {
+    await execFileAsync(process.execPath, [CLI_PATH, "--stop"], { env, timeout: 5000 });
+    oldDaemon.kill();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+  await once(oldDaemon.stdout, "data", { signal: AbortSignal.timeout(5000) });
+
+  const { stdout } = await execFileAsync(process.execPath, [CLI_PATH, "--offline", "--no-open", mdFile], {
+    env,
+    timeout: 10_000,
+  });
+  const url = new URL(stdout.trim());
+  const health = await (await fetch(new URL("/health", url))).json();
+  assert.equal(health.protocolVersion, DAEMON_PROTOCOL_VERSION);
+  assert.notEqual(health.pid, oldDaemon.pid);
+  assert.equal(fs.existsSync(openLog), false);
+  const page = await fetch(url);
+  assert.equal(page.status, 200);
+  assert.match(page.headers.get("content-security-policy"), /img-src 'self' data:/);
+  assert.match(await page.text(), /data-offline-forced="true"/);
 });
 
 test("browser launcher resolves Windows Edge, Firefox chromeless profile, and macOS Safari", () => {
@@ -1268,9 +1321,29 @@ test("security: server blocks DNS rebinding Host, cross-origin requests, missing
   }
 });
 
-test("security: VS Code-style workspace trust blocks remote images by default, persists trust, keeps scripts & HTTP blocked, and honors offline mode", async () => {
+test("security: local HTTP applies only to loopback image URLs and picture sources", () => {
+  const markdown = [
+    "![Loopback](http://127.0.0.1:9000/a.png)",
+    "![LAN](http://192.168.0.25:9000/b.png)",
+    '<img src="http://localhost.example.test/c.png" alt="Public">',
+    '<picture><source srcset="http://localhost:9000/d.png 1x, http://public.example.test/e.png 2x"><img src="fallback.png" referrerpolicy="unsafe-url"></picture>',
+  ].join("\n\n");
+  const https = renderMarkdown(markdown, { allowRemoteImages: true });
+  assert.doesNotMatch(https.html, /(?:src|srcset)="http:/);
+  assert.equal(https.blockedRemoteImages, 5);
+
+  const localHttp = renderMarkdown(markdown, { securityLevel: PREVIEW_SECURITY.LOCAL_HTTP });
+  assert.match(localHttp.html, /src="http:\/\/127\.0\.0\.1:9000\/a\.png"/);
+  assert.match(localHttp.html, /srcset="http:\/\/localhost:9000\/d\.png 1x"/);
+  assert.match(localHttp.html, /src="fallback\.png" referrerpolicy="no-referrer"/);
+  assert.doesNotMatch(localHttp.html, /192\.168\.0\.25|localhost\.example\.test|public\.example\.test/);
+  assert.equal(localHttp.blockedRemoteImages, 3);
+});
+
+test("security: preview presets persist by workspace, update open tabs, and honor offline mode", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kate-md-sec-trust-"));
   const trustFile = path.join(tmpDir, "config", "trusted.json");
+  const recordsDir = `${trustFile}.d`;
   const repoDir = path.join(tmpDir, "repo");
   const subDir = path.join(repoDir, "docs");
   fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
@@ -1283,6 +1356,7 @@ test("security: VS Code-style workspace trust blocks remote images by default, p
       "",
       "![npm badge](https://img.shields.io/npm/v/kate-md-preview)",
       "![plain http](http://insecure.example/logo.png)",
+      "![local server](http://localhost:43210/logo.png)",
       "![local pic](local.png)",
       '<script>window.__pwned = true;</script>',
     ].join("\n")
@@ -1315,16 +1389,19 @@ test("security: VS Code-style workspace trust blocks remote images by default, p
 
     const html1 = await resp1.text();
     assert.match(html1, /data-trusted="false"/);
-    assert.match(html1, /data-remote-images="1"/);
+    assert.match(html1, /data-security-level="default"/);
+    assert.match(html1, /data-remote-images="2"/);
+    assert.match(html1, /data-blocked-remote-images="3"/);
     assert.match(html1, /id="trust-btn"/);
     assert.match(html1, /data-remote-blocked="true"/);
     assert.doesNotMatch(html1, /https:\/\/img\.shields\.io/);
     assert.doesNotMatch(html1, /http:\/\/insecure\.example/);
+    assert.doesNotMatch(html1, /http:\/\/localhost/);
     assert.doesNotMatch(html1, /__pwned/);
     assert.doesNotMatch(html1, /<script(?![^>]*\bsrc=)/i, "page must have zero inline scripts");
     assert.match(html1, /<img src="local\.png" alt="local pic"/);
 
-    // 2. Click Trust button -> POST /api/trust
+    // The legacy trust request used by older callers selects HTTPS only.
     const trustResp = await fetch(`${origin}/api/trust`, {
       method: "POST",
       headers: {
@@ -1337,12 +1414,18 @@ test("security: VS Code-style workspace trust blocks remote images by default, p
     assert.deepEqual(await trustResp.json(), { ok: true, trusted: true });
 
     // Trust persists to disk (0600 on POSIX) and survives reload
-    assert.ok(fs.existsSync(trustFile));
+    const [recordName, ...others] = fs.readdirSync(recordsDir);
+    assert.match(recordName, /^[0-9a-f]{64}\.json$/);
+    assert.deepEqual(others, []);
+    const recordPath = path.join(recordsDir, recordName);
     if (process.platform !== "win32") {
-      assert.equal(fs.statSync(trustFile).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(recordPath).mode & 0o777, 0o600);
     }
     const reloadedStore = createTrustStore({ filePath: trustFile, persist: true });
-    assert.equal(reloadedStore.isTrusted(repoDir), true);
+    const legacyRecord = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+    delete legacyRecord.level;
+    fs.writeFileSync(recordPath, JSON.stringify(legacyRecord));
+    assert.equal(reloadedStore.getSecurityLevel(repoDir), PREVIEW_SECURITY.HTTPS);
 
     // Reloading preview allows HTTPS images with no-referrer, while still blocking HTTP & scripts
     const resp2 = await fetch(url);
@@ -1352,12 +1435,41 @@ test("security: VS Code-style workspace trust blocks remote images by default, p
     assert.match(csp2, /script-src 'self'/);
     const html2 = await resp2.text();
     assert.match(html2, /data-trusted="true"/);
+    assert.match(html2, /data-security-level="https"/);
     assert.match(
       html2,
       /<img src="https:\/\/img\.shields\.io\/npm\/v\/kate-md-preview"[^>]*referrerpolicy="no-referrer"/
     );
     assert.doesNotMatch(html2, /http:\/\/insecure\.example/);
+    assert.doesNotMatch(html2, /http:\/\/localhost/);
     assert.doesNotMatch(html2, /__pwned/);
+
+    const changeLevel = (level, session = sessionId) => fetch(`${origin}/api/trust`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Preview-Csrf": instance.csrfToken,
+      },
+      body: JSON.stringify({ session, level }),
+    });
+    const invalidLevel = await changeLevel("all-http");
+    assert.equal(invalidLevel.status, 400);
+    await invalidLevel.text();
+    assert.equal(reloadedStore.getSecurityLevel(repoDir), PREVIEW_SECURITY.HTTPS);
+
+    const localHttp = await changeLevel(PREVIEW_SECURITY.LOCAL_HTTP);
+    assert.equal(localHttp.status, 200);
+    assert.deepEqual(await localHttp.json(), { ok: true, level: "local-http" });
+    assert.equal(reloadedStore.getSecurityLevel(repoDir), PREVIEW_SECURITY.LOCAL_HTTP);
+    const localPage = await fetch(url);
+    const localPolicy = localPage.headers.get("content-security-policy");
+    assert.match(localPolicy, /img-src 'self' https: data: http:\/\/localhost:\* http:\/\/127\.0\.0\.1:\*;/);
+    assert.match(localPolicy, /script-src 'self';/);
+    const localHtml = await localPage.text();
+    assert.match(localHtml, /data-security-level="local-http" aria-pressed="true"/);
+    assert.ok(localHtml.includes(`<code>${fs.realpathSync(repoDir)}</code>`));
+    assert.match(localHtml, /<img src="http:\/\/localhost:43210\/logo\.png"[^>]*referrerpolicy="no-referrer"/);
+    assert.doesNotMatch(localHtml, /http:\/\/insecure\.example|__pwned/);
 
     // 3. Offline mode via /api/open allocates an isolated offline session without clobbering the normal session
     const offlineOpen = await fetch(`${origin}/api/open`, {
@@ -1386,19 +1498,14 @@ test("security: VS Code-style workspace trust blocks remote images by default, p
 
     const offlinePage = await fetch(offlineJson.url);
     assert.match(offlinePage.headers.get("content-security-policy") || "", /img-src 'self' data:/);
-    const offlineTrustTry = await fetch(`${origin}/api/trust`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Preview-Csrf": instance.csrfToken,
-      },
-      body: JSON.stringify({ session: offlineSessionId, trusted: true }),
-    });
+    assert.doesNotMatch(await offlinePage.text(), /http:\/\/localhost|https:\/\/img\.shields\.io/);
+    const offlineTrustTry = await changeLevel(PREVIEW_SECURITY.LOCAL_HTTP, offlineSessionId);
     assert.equal(offlineTrustTry.status, 409);
 
     // Meanwhile the normal session stays trusted until explicitly revoked
     const stillTrustedPage = await fetch(url);
-    assert.match(stillTrustedPage.headers.get("content-security-policy") || "", /img-src 'self' https: data:/);
+    assert.match(stillTrustedPage.headers.get("content-security-policy") || "", /img-src 'self' https: data: http:\/\/localhost/);
+    await stillTrustedPage.text();
 
     const revokeResp = await fetch(`${origin}/api/trust`, {
       method: "POST",
@@ -1416,22 +1523,152 @@ test("security: VS Code-style workspace trust blocks remote images by default, p
     assert.doesNotMatch(await resp3.text(), /https:\/\/img\.shields\.io/);
 
     // 4. instance.trustFile() on a nested file trusts the enclosing Git repo root and tightens existing permissions atomically
+    assert.equal(instance.trustFile(mdFile, true), true);
     if (process.platform !== "win32") {
-      fs.chmodSync(trustFile, 0o644);
+      fs.chmodSync(recordPath, 0o644);
     }
     assert.equal(instance.trustFile(mdFile, true), true);
     assert.equal(trustStore.isTrusted(repoDir), true);
     if (process.platform !== "win32") {
-      assert.equal(fs.statSync(trustFile).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(recordPath).mode & 0o777, 0o600);
     }
-    assert.deepEqual(
-      fs.readdirSync(path.dirname(trustFile)).filter((name) => name.endsWith(".tmp")),
-      []
-    );
+    assert.deepEqual(fs.readdirSync(recordsDir), [recordName]);
+
+    // A change from another store reaches the open preview even when both levels allow HTTPS.
+    const fragmentQuery = `session=${sessionId}&file=docs/guide.md`;
+    const events = await fetch(`${origin}/api/events?${fragmentQuery}&level=https`, {
+      signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(events.status, 200);
+    const reader = events.body.getReader();
+    try {
+      reloadedStore.setSecurityLevel(repoDir, PREVIEW_SECURITY.LOCAL_HTTP);
+      const fragment = await fetch(`${origin}/api/fragment?${fragmentQuery}`);
+      const data = await fragment.json();
+      assert.equal(data.securityLevel, PREVIEW_SECURITY.LOCAL_HTTP);
+      assert.match(data.html, /http:\/\/localhost:43210\/logo\.png/);
+      let received = "";
+      const decoder = new TextDecoder();
+      while (!received.includes("event: update\n")) {
+        const { value, done } = await reader.read();
+        assert.equal(done, false);
+        received += decoder.decode(value, { stream: true });
+      }
+      const reset = await changeLevel(PREVIEW_SECURITY.DEFAULT);
+      assert.deepEqual(await reset.json(), { ok: true, level: "default" });
+      const blocked = await (await fetch(`${origin}/api/fragment?${fragmentQuery}`)).json();
+      assert.equal(blocked.securityLevel, PREVIEW_SECURITY.DEFAULT);
+      assert.doesNotMatch(blocked.html, /http:\/\/localhost|https:\/\/img\.shields\.io/);
+    } finally {
+      await reader.cancel();
+    }
   } finally {
     await new Promise((resolve) => instance.server.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("trust store observes revocations and preserves independent writes across processes", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kate-md-trust-writers-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const filePath = path.join(tmpDir, "trusted.json");
+  const revoked = fs.mkdtempSync(path.join(tmpDir, "revoked-"));
+  const kept = fs.mkdtempSync(path.join(tmpDir, "kept-"));
+  const added = fs.mkdtempSync(path.join(tmpDir, "added-"));
+  fs.writeFileSync(filePath, JSON.stringify({ version: 1, trustedPaths: [revoked] }));
+
+  const first = createTrustStore({ filePath });
+  assert.equal(first.isTrusted(revoked), false, "path-only legacy grants require approval");
+  first.setTrusted(revoked, true);
+  const second = createTrustStore({ filePath });
+  assert.equal(second.isTrusted(revoked), true);
+  first.setTrusted(revoked, false);
+  assert.equal(second.isTrusted(revoked), false);
+  second.setTrusted(kept, true);
+  assert.equal(first.isTrusted(revoked), false);
+  assert.equal(first.isTrusted(kept), true);
+
+  const storeModule = new URL("../src/trust.mjs", import.meta.url);
+  const worker = `
+    import { createTrustStore } from ${JSON.stringify(storeModule.href)};
+    const [filePath, target, trusted] = process.argv.slice(1);
+    const store = createTrustStore({ filePath });
+    for (let i = 0; i < 30; i++) store.setTrusted(target, trusted === "true");
+  `;
+  await Promise.all([
+    execFileAsync(process.execPath, ["--input-type=module", "-e", worker, filePath, kept, "false"]),
+    execFileAsync(process.execPath, ["--input-type=module", "-e", worker, filePath, added, "true"]),
+  ]);
+  assert.deepEqual(first.list(), [fs.realpathSync(added)]);
+});
+
+test("preview sessions and trust records stay bound to the original filesystem objects", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kate-md-identity-"));
+  const root = path.join(tmpDir, "repo");
+  const movedRoot = path.join(tmpDir, "moved");
+  const replacement = path.join(tmpDir, "replacement");
+  const filePath = path.join(tmpDir, "config", "trusted.json");
+  const md = "# Workspace\n\n![image](https://example.test/image.png)\n";
+  for (const dir of [root, replacement]) {
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, "README.md"), md);
+    fs.writeFileSync(path.join(dir, "image.png"), "image");
+  }
+  const mdFile = path.join(root, "README.md");
+  const store = createTrustStore({ filePath });
+  const instance = await startServer({ writeState: false, idleTimeoutMs: 0, trustStore: store });
+  t.after(async () => {
+    await new Promise((resolve) => instance.server.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+  instance.trustFile(mdFile);
+  const oldUrl = new URL(instance.openFile(mdFile));
+  const oldId = oldUrl.pathname.split("/")[2];
+  const initial = await fetch(oldUrl);
+  assert.match(initial.headers.get("content-security-policy"), /img-src 'self' https: data:/);
+  await initial.text();
+
+  // Replacing an ordinary document inside the same workspace preserves the scope.
+  const edit = path.join(root, "edit.md");
+  fs.writeFileSync(edit, md);
+  fs.renameSync(edit, mdFile);
+  assert.equal(instance.openFile(mdFile), oldUrl.href);
+
+  fs.renameSync(root, movedRoot);
+  fs.symlinkSync(replacement, root, "junction");
+  const reloaded = createTrustStore({ filePath });
+  assert.equal(reloaded.isTrusted(root), false);
+  assert.equal(reloaded.isTrusted(replacement), false);
+  assert.equal((await fetch(oldUrl)).status, 403);
+
+  fs.rmSync(root);
+  fs.renameSync(replacement, root);
+  assert.equal(store.isTrusted(root), false);
+  for (const url of [
+    oldUrl,
+    new URL("image.png", oldUrl),
+    new URL(`/api/fragment?session=${oldId}&file=README.md`, oldUrl),
+    new URL(`/api/events?session=${oldId}&file=README.md`, oldUrl),
+  ]) {
+    const response = await fetch(url);
+    assert.equal(response.status, 403);
+    await response.text();
+  }
+  const staleGrant = await fetch(new URL("/api/trust", oldUrl), {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Preview-Csrf": instance.csrfToken },
+    body: JSON.stringify({ session: oldId, trusted: true }),
+  });
+  assert.equal(staleGrant.ok, false);
+  await staleGrant.text();
+
+  const newUrl = instance.openFile(mdFile);
+  assert.notEqual(newUrl, oldUrl.href);
+  const page = await fetch(newUrl);
+  assert.match(page.headers.get("content-security-policy"), /img-src 'self' data:/);
+  await page.text();
+  assert.equal(instance.trustFile(mdFile), true);
+  assert.equal(store.isTrusted(root), true);
 });
 
 test("security: shared drop folders lock to single-file scope/trust and rogue ~/.git is never climbed", async () => {
@@ -1504,18 +1741,29 @@ test("security: shared drop folders lock to single-file scope/trust and rogue ~/
     const otherResp = await fetch(otherUrl);
     assert.match(otherResp.headers.get("content-security-policy") || "", /img-src 'self' data:/);
     assert.match(await otherResp.text(), /data-trusted="false"/);
+
+    fs.renameSync(dlUntrusted, path.join(fakeDownloads, "original.md"));
+    fs.writeFileSync(dlUntrusted, "# Replacement\n\n![image](https://example.test/image.png)\n");
+    assert.equal(trustStore.isTrusted(dlUntrusted), false);
+    assert.equal((await fetch(dlUrl)).status, 403);
+    const replacementUrl = instance.openFile(dlUntrusted);
+    assert.notEqual(replacementUrl, dlUrl);
+    const replacementPage = await fetch(replacementUrl);
+    assert.match(replacementPage.headers.get("content-security-policy"), /img-src 'self' data:/);
+    await replacementPage.text();
   } finally {
     await new Promise((resolve) => instance.server.close(resolve));
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
 
-test("security: preview.js hides Trust button on normal documents even when workspace is trusted", () => {
+test("security: preview menu stays hidden on local documents and saves the selected preset", async () => {
   const previewSrc = fs.readFileSync(path.resolve(__dirname, "../src/assets/preview.js"), "utf8");
 
-  function runPreview({ trusted, remoteImages, offlineForced = false }) {
+  function runPreview({ securityLevel = "default", remoteImages = 0, blockedImages = 0, offlineForced = false } = {}) {
     function makeEl() {
       const attrs = new Map();
+      const listeners = new Map();
       return {
         hidden: true,
         disabled: false,
@@ -1527,19 +1775,26 @@ test("security: preview.js hides Trust button on normal documents even when work
         setAttribute(k, v) { attrs.set(k, String(v)); },
         removeAttribute(k) { attrs.delete(k); },
         getAttribute(k) { return attrs.get(k) ?? null; },
-        addEventListener() {},
+        addEventListener(type, listener) { listeners.set(type, listener); },
+        click() { return listeners.get("click")?.(); },
+        focus() { this.focused = true; },
         querySelector() { return null; },
         querySelectorAll() { return []; },
         contains() { return false; },
       };
     }
 
-    const trustLabel = makeEl();
     const trustBtn = makeEl();
-    trustBtn.querySelector = (sel) => (sel === "#trust-label" ? trustLabel : null);
+    const trustMenu = makeEl();
+    const options = Object.values(PREVIEW_SECURITY).map((level) => {
+      const option = makeEl();
+      option.dataset.securityLevel = level;
+      return option;
+    });
+    trustMenu.querySelectorAll = () => options;
 
     const topbar = makeEl();
-    topbar.querySelector = (sel) => (sel === "#trust-btn" ? trustBtn : null);
+    topbar.querySelector = (sel) => ({ "#trust-btn": trustBtn, "#trust-menu": trustMenu }[sel] ?? null);
 
     const article = makeEl();
     const pageLayout = makeEl();
@@ -1552,8 +1807,9 @@ test("security: preview.js hides Trust button on normal documents even when work
         fragmentUrl: "",
         eventsUrl: "",
         sessionId: "abc123",
-        trusted: trusted ? "true" : "false",
+        securityLevel,
         remoteImages: String(remoteImages),
+        blockedRemoteImages: String(blockedImages),
         offlineForced: offlineForced ? "true" : "false",
       },
     };
@@ -1574,44 +1830,57 @@ test("security: preview.js hides Trust button on normal documents even when work
       addEventListener() {},
     };
 
+    const requests = [];
     const window = {
       innerWidth: 1400,
       innerHeight: 900,
       scrollY: 0,
       addEventListener() {},
       scrollTo() {},
-      location: { reload() {} },
+      location: { reloaded: false, reload() { this.reloaded = true; } },
     };
 
     runInNewContext(previewSrc, {
       document,
       window,
+      async fetch(url, init) {
+        requests.push({ url, init });
+        return { ok: true };
+      },
       localStorage: { getItem: () => null, setItem() {} },
       requestAnimationFrame: (fn) => fn(),
       history: { replaceState() {} },
     });
 
-    return { trustBtn, trustLabel };
+    return { trustBtn, trustMenu, options, requests, window };
   }
 
-  // Normal local docs (0 remote images): Trust button MUST stay hidden regardless of trust/offline state
-  assert.equal(runPreview({ trusted: false, remoteImages: 0 }).trustBtn.hidden, true);
-  assert.equal(runPreview({ trusted: true, remoteImages: 0 }).trustBtn.hidden, true);
-  assert.equal(runPreview({ trusted: false, remoteImages: 0, offlineForced: true }).trustBtn.hidden, true);
+  assert.equal(runPreview().trustBtn.hidden, true);
+  assert.equal(runPreview({ securityLevel: "https" }).trustBtn.hidden, true);
+  assert.equal(runPreview({ offlineForced: true }).trustBtn.hidden, true);
 
-  // Docs with remote HTTPS images: show restrained button according to state
-  const blocked = runPreview({ trusted: false, remoteImages: 2 });
+  const blocked = runPreview({ blockedImages: 1 });
   assert.equal(blocked.trustBtn.hidden, false);
   assert.equal(blocked.trustBtn.dataset.state, "blocked");
-  assert.equal(blocked.trustLabel.textContent, "2 remote images · Trust");
+  blocked.trustBtn.click();
+  assert.equal(blocked.trustMenu.hidden, false);
+  assert.equal(blocked.trustBtn.getAttribute("aria-expanded"), "true");
+  assert.equal(blocked.options[0].focused, true);
+  await blocked.options[2].click();
+  assert.equal(blocked.requests.length, 1);
+  assert.equal(blocked.requests[0].url, "/api/trust");
+  assert.equal(blocked.requests[0].init.headers["X-Preview-Csrf"], "csrf");
+  assert.deepEqual(JSON.parse(blocked.requests[0].init.body), { session: "abc123", level: "local-http" });
+  assert.equal(blocked.window.location.reloaded, true);
 
-  const trusted = runPreview({ trusted: true, remoteImages: 2 });
+  const trusted = runPreview({ securityLevel: "https", remoteImages: 2 });
   assert.equal(trusted.trustBtn.hidden, false);
   assert.equal(trusted.trustBtn.dataset.state, "trusted");
-  assert.equal(trusted.trustLabel.textContent, "Trusted");
 
-  const offline = runPreview({ trusted: false, remoteImages: 1, offlineForced: true });
+  const offline = runPreview({ blockedImages: 1, offlineForced: true });
   assert.equal(offline.trustBtn.hidden, false);
   assert.equal(offline.trustBtn.disabled, true);
   assert.equal(offline.trustBtn.dataset.state, "offline");
+  offline.trustBtn.click();
+  assert.equal(offline.trustMenu.hidden, true);
 });

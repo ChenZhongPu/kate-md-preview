@@ -7,11 +7,15 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { renderMarkdown } from "./renderer.mjs";
 import { getCacheRoot } from "./browser.mjs";
-import { canonicalizePath, createTrustStore, writeFileAtomic0600 } from "./trust.mjs";
+import { canonicalizePath, createTrustStore, getPathIdentity, writeFileAtomic0600 } from "./trust.mjs";
+import { isPreviewSecurityLevel, LOOPBACK_IMAGE_HOSTS, PREVIEW_SECURITY } from "./preview-security.mjs";
 
 const require = createRequire(import.meta.url);
 const pkg = require("../package.json");
 const ASSETS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "assets");
+
+// Bump when a daemon from the same package version must no longer serve this CLI.
+export const DAEMON_PROTOCOL_VERSION = 2;
 
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const MAX_OPEN_BODY_BYTES = 64 * 1024;
@@ -103,24 +107,20 @@ export function getDefaultRestrictedDirs({
   return dirs;
 }
 
-function resolveSessionScope(absFile, restrictedDirs) {
-  const realFile = canonicalizePath(absFile);
+function resolveSessionScope(realFile, restrictedDirs) {
   const fsRoot = path.parse(realFile).root;
-  const parentDir = canonicalizePath(path.dirname(realFile));
+  const parentDir = path.dirname(realFile);
 
   let cur = parentDir;
   for (let i = 0; i < 20; i++) {
-    const canonicalCur = canonicalizePath(cur);
     // Never climb into or accept filesystem root, $HOME, /tmp, or shared drop folders as a repo root
-    if (canonicalCur === fsRoot || restrictedDirs.has(canonicalCur)) {
+    if (cur === fsRoot || restrictedDirs.has(cur)) {
       break;
     }
-    if (fs.existsSync(path.join(canonicalCur, ".git"))) {
-      return { rootDir: canonicalCur, trustTarget: canonicalCur, singleFile: null };
+    if (fs.existsSync(path.join(cur, ".git"))) {
+      return { rootDir: cur, trustTarget: cur, singleFile: null };
     }
-    const parent = path.dirname(canonicalCur);
-    if (parent === canonicalCur) break;
-    cur = parent;
+    cur = path.dirname(cur);
   }
 
   if (parentDir === fsRoot || restrictedDirs.has(parentDir)) {
@@ -236,13 +236,16 @@ const BASE_SECURITY_HEADERS = {
   "X-Frame-Options": "DENY",
 };
 
-function buildPreviewCsp({ allowRemoteImages }) {
-  const imgSrc = allowRemoteImages ? "'self' https: data:" : "'self' data:";
+function buildPreviewCsp(securityLevel) {
+  const imgSources = securityLevel === PREVIEW_SECURITY.DEFAULT ? ["'self'", "data:"] : ["'self'", "https:", "data:"];
+  if (securityLevel === PREVIEW_SECURITY.LOCAL_HTTP) {
+    imgSources.push(...LOOPBACK_IMAGE_HOSTS.map((host) => `http://${host}:*`));
+  }
   return [
     "default-src 'none'",
     "script-src 'self'",
     "style-src 'self' 'unsafe-inline'",
-    `img-src ${imgSrc}`,
+    `img-src ${imgSources.join(" ")}`,
     "font-src 'self'",
     "connect-src 'self'",
     "media-src 'self'",
@@ -267,6 +270,12 @@ function buildRedirectCsp() {
   ].join("; ");
 }
 
+const SECURITY_OPTIONS = [
+  [PREVIEW_SECURITY.DEFAULT, "Default Protection", "Load images served by the preview."],
+  [PREVIEW_SECURITY.HTTPS, "Allow HTTPS", "Also load remote HTTPS images."],
+  [PREVIEW_SECURITY.LOCAL_HTTP, "Allow Local HTTP", "Also load HTTP images from localhost and 127.0.0.1."],
+];
+
 function buildPageHtml({
   title,
   relPath,
@@ -276,12 +285,15 @@ function buildPageHtml({
   port,
   pid,
   csrfToken,
-  trusted,
+  securityLevel,
+  securityPath,
+  singleFile,
   remoteImages,
+  blockedRemoteImages,
   offlineForced,
 }) {
   const fragmentUrl = `/api/fragment?session=${encodeURIComponent(sessionId)}&file=${encodeURIComponent(encodedRelPath)}`;
-  const eventsUrl = `/api/events?session=${encodeURIComponent(sessionId)}&file=${encodeURIComponent(encodedRelPath)}`;
+  const eventsUrl = `/api/events?session=${encodeURIComponent(sessionId)}&file=${encodeURIComponent(encodedRelPath)}&level=${securityLevel}`;
 
   return `<!DOCTYPE html>
 <html lang="en" data-theme="auto">
@@ -558,7 +570,48 @@ function buildPageHtml({
       opacity: 0.65;
     }
 
+    .trust-menu {
+      position: absolute;
+      top: calc(100% + 6px);
+      right: 12px;
+      width: min(340px, calc(100vw - 24px));
+      box-sizing: border-box;
+      padding: 12px;
+      border: 1px solid var(--bar-border);
+      border-radius: 9px;
+      background: var(--page-bg);
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18);
+      font-size: 13px;
+    }
+
+    .trust-scope {
+      margin: 4px 0 10px;
+      color: var(--muted-fg);
+      overflow-wrap: anywhere;
+    }
+
+    .trust-option {
+      display: block;
+      width: 100%;
+      padding: 7px 9px;
+      border: 1px solid transparent;
+      border-radius: 5px;
+      color: inherit;
+      background: transparent;
+      font: inherit;
+      text-align: left;
+      cursor: pointer;
+    }
+
+    .trust-option:hover,
+    .trust-option[aria-pressed="true"] { background: var(--chip-bg); }
+    .trust-option[aria-pressed="true"] { border-color: var(--alert-note); }
+    .trust-option[aria-pressed="true"] strong::after { content: " ✓"; }
+    .trust-option span { display: block; margin-top: 2px; color: var(--muted-fg); font-size: 12px; }
+    .trust-error { margin: 6px 0 0; color: var(--alert-caution); }
+
     .trust-btn:focus-visible,
+    .trust-option:focus-visible,
     .theme-opt:focus-visible,
     .outline-toggle:focus-visible,
     .width-toggle:focus-visible,
@@ -925,8 +978,10 @@ function buildPageHtml({
   data-fragment-url="${escapeHtml(fragmentUrl)}"
   data-events-url="${escapeHtml(eventsUrl)}"
   data-session-id="${escapeHtml(sessionId)}"
-  data-trusted="${trusted ? "true" : "false"}"
-  data-remote-images="${escapeHtml(remoteImages)}"
+  data-trusted="${securityLevel !== PREVIEW_SECURITY.DEFAULT}"
+  data-security-level="${securityLevel}"
+  data-remote-images="${remoteImages}"
+  data-blocked-remote-images="${blockedRemoteImages}"
   data-offline-forced="${offlineForced ? "true" : "false"}"
 >
   <header class="topbar">
@@ -949,12 +1004,21 @@ function buildPageHtml({
       </span>
     </div>
     <div class="topbar-actions">
-      <button id="trust-btn" class="trust-btn" type="button" aria-pressed="${trusted ? "true" : "false"}" hidden>
+      <button id="trust-btn" class="trust-btn" type="button" aria-expanded="false" aria-controls="trust-menu" hidden>
         <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M8 1.75L2.75 4v3.8c0 3.25 2.25 5.85 5.25 6.45 3-.6 5.25-3.2 5.25-6.45V4L8 1.75z" />
         </svg>
-        <span id="trust-label"></span>
+        <span id="trust-label">${offlineForced ? "Offline" : "Preview Security"}</span>
       </button>
+      <div id="trust-menu" class="trust-menu" role="group" aria-label="Preview security" hidden>
+        <strong>Preview security</strong>
+        <p class="trust-scope">${singleFile ? "File" : "Folder"} <code>${escapeHtml(securityPath)}</code></p>
+        ${SECURITY_OPTIONS.map(([level, label, description]) => `
+          <button type="button" class="trust-option" data-security-level="${level}" aria-pressed="${level === securityLevel}">
+            <strong>${label}</strong><span>${description}</span>
+          </button>`).join("")}
+        <p class="trust-error" role="status" hidden>Could not save the security setting. Reopen the preview and try again.</p>
+      </div>
       <div id="zoom-control" class="zoom-control" role="group" aria-label="Zoom">
         <button id="zoom-out" class="zoom-btn zoom-step" type="button" aria-label="Zoom out" title="Zoom out (Ctrl+-)">
           <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
@@ -1019,8 +1083,8 @@ function buildPageHtml({
 </html>`;
 }
 
-function serveStaticFile(res, filePath, { sandboxSvg = false } = {}) {
-  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+function serveStaticFile(res, filePath, { sandboxSvg = false, fd } = {}) {
+  if (fd === undefined && (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile())) {
     res.writeHead(404, { ...BASE_SECURITY_HEADERS, "Content-Type": "text/plain; charset=utf-8" });
     res.end("Not Found");
     return;
@@ -1035,7 +1099,10 @@ function serveStaticFile(res, filePath, { sandboxSvg = false } = {}) {
     headers["Content-Security-Policy"] = "default-src 'none'; sandbox";
   }
   res.writeHead(200, headers);
-  fs.createReadStream(filePath).pipe(res);
+  const stream = fs.createReadStream(filePath, { fd });
+  stream.on("error", () => res.destroy());
+  res.on("close", () => stream.destroy());
+  stream.pipe(res);
 }
 
 export function startServer({
@@ -1062,33 +1129,58 @@ export function startServer({
     return offline || Boolean(session?.offline);
   }
 
-  function isSessionTrusted(session) {
-    if (!session || isSessionOffline(session)) return false;
-    return trustStore.isTrusted(session.trustTarget);
+  function isSessionCurrent(session) {
+    return getPathIdentity(session.rootDir) === session.rootIdentity &&
+      (!session.singleFile || getPathIdentity(session.singleFile) === session.trustIdentity);
+  }
+
+  function getSessionSecurityLevel(session) {
+    if (isSessionOffline(session)) return PREVIEW_SECURITY.DEFAULT;
+    return trustStore.getSecurityLevel(session.trustTarget, session.trustIdentity);
+  }
+
+  function setSessionSecurityLevel(session, level) {
+    if (!isSessionCurrent(session)) {
+      throw new Error("Preview scope changed. Reopen the preview to change security settings.");
+    }
+    return trustStore.setSecurityLevel(session.trustTarget, level, session.trustIdentity);
   }
 
   function getOrCreateSession(absFile, { offline: reqOffline = false } = {}) {
-    const realFile = canonicalizePath(absFile);
+    const realFile = fs.realpathSync(absFile);
     const { rootDir, trustTarget, singleFile } = resolveSessionScope(realFile, restrictedSet);
+    const rootIdentity = getPathIdentity(rootDir);
+    const trustIdentity = singleFile ? getPathIdentity(singleFile) : rootIdentity;
+    if (!rootIdentity || !trustIdentity) {
+      throw new Error("Preview scope changed or is unavailable.");
+    }
     const sessionOffline = offline || Boolean(reqOffline);
-    const sessionKey = `${trustTarget}\0${singleFile ? "file" : "dir"}\0${sessionOffline ? "offline" : "normal"}`;
+    const sessionKey = [rootDir, rootIdentity, trustTarget, trustIdentity, sessionOffline].join("\0");
     let id = sessionIdByKey.get(sessionKey);
     if (!id) {
       id = crypto.randomBytes(12).toString("hex");
       sessionIdByKey.set(sessionKey, id);
-      sessionsById.set(id, { rootDir, trustTarget, singleFile, offline: sessionOffline });
+      sessionsById.set(id, {
+        rootDir,
+        rootIdentity,
+        trustTarget,
+        trustIdentity,
+        singleFile,
+        offline: sessionOffline,
+      });
     }
     const relPath = path
       .relative(rootDir, realFile)
       .split(path.sep)
       .map(encodeURIComponent)
       .join("/");
-    return { id, rootDir, trustTarget, relPath, session: sessionsById.get(id) };
+    return { id, relPath, session: sessionsById.get(id) };
   }
 
   function resolveSessionPath(sessionId, encodedRelPath) {
     const session = sessionsById.get(sessionId);
     if (!session) return null;
+    if (!isSessionCurrent(session)) return { blocked: true, reason: "scope-changed" };
     const decodedRel = encodedRelPath
       .split("/")
       .map((seg) => {
@@ -1107,20 +1199,16 @@ export function startServer({
     if (isSensitiveRelPath(lexicalRel)) {
       return { blocked: true, reason: "sensitive" };
     }
-    if (!fs.existsSync(resolved)) {
-      return null;
-    }
-
     // Realpath check blocks symlinks pointing outside the session root
-    let realRoot;
     let realTarget;
+    let stat;
     try {
-      realRoot = fs.realpathSync(session.rootDir);
       realTarget = fs.realpathSync(resolved);
+      stat = fs.lstatSync(realTarget);
     } catch {
       return null;
     }
-    const realRel = path.relative(realRoot, realTarget);
+    const realRel = path.relative(session.rootDir, realTarget);
     if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
       return { blocked: true, reason: "symlink" };
     }
@@ -1130,27 +1218,58 @@ export function startServer({
     if (session.singleFile && realTarget !== session.singleFile) {
       return { blocked: true, reason: "single-file" };
     }
+    if (!stat.isFile() && !stat.isDirectory()) return { blocked: true, reason: "file-type" };
 
     return {
       blocked: false,
       absPath: realTarget,
-      rootDir: realRoot,
+      stat,
       session,
       relPath: realRel.split(path.sep).join("/"),
     };
   }
 
+  function openSessionFile(absPath, session) {
+    const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = fs.constants;
+    const fd = fs.openSync(absPath, O_RDONLY | (O_NONBLOCK ?? 0) | (O_NOFOLLOW ?? 0));
+    try {
+      const opened = fs.fstatSync(fd, { bigint: true });
+      const current = fs.lstatSync(absPath, { bigint: true });
+      if (
+        !opened.isFile() ||
+        !current.isFile() ||
+        opened.dev !== current.dev ||
+        opened.ino !== current.ino ||
+        fs.realpathSync(absPath) !== absPath ||
+        !isSessionCurrent(session)
+      ) {
+        throw new Error("Preview file or scope changed.");
+      }
+      return fd;
+    } catch (err) {
+      fs.closeSync(fd);
+      throw err;
+    }
+  }
+
+  function readSessionFile(absPath, session) {
+    const fd = openSessionFile(absPath, session);
+    try {
+      return fs.readFileSync(fd, "utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
   function readAndRenderFile(absPath, session) {
-    const source = fs.readFileSync(absPath, "utf8");
-    const trusted = isSessionTrusted(session);
-    const { html, title, remoteImages, blockedRemoteImages } = renderMarkdown(source, {
-      allowRemoteImages: trusted,
-    });
+    const source = readSessionFile(absPath, session);
+    const securityLevel = getSessionSecurityLevel(session);
+    const { html, title, remoteImages, blockedRemoteImages } = renderMarkdown(source, { securityLevel });
     return {
       html,
       title: title || path.basename(absPath),
       hash: contentHash(source),
-      trusted,
+      securityLevel,
       remoteImages,
       blockedRemoteImages,
     };
@@ -1180,14 +1299,15 @@ export function startServer({
     return true;
   }
 
-  function subscribeFileWatch(absPath, res) {
-    let entry = watchers.get(absPath);
+  function subscribeFileWatch(sessionId, { absPath, session }, res) {
+    const key = `${sessionId}\0${absPath}`;
+    let entry = watchers.get(key);
     if (!entry) {
       const dir = path.dirname(absPath);
       const targetName = path.basename(absPath);
       let lastHash = "";
       try {
-        lastHash = contentHash(fs.readFileSync(absPath, "utf8"));
+        lastHash = contentHash(readSessionFile(absPath, session));
       } catch {
         // ignore
       }
@@ -1207,8 +1327,7 @@ export function startServer({
           clearTimeout(state.timer);
           state.timer = setTimeout(() => {
             try {
-              if (!fs.existsSync(absPath)) return;
-              const text = fs.readFileSync(absPath, "utf8");
+              const text = readSessionFile(absPath, session);
               const hash = contentHash(text);
               if (hash === state.lastHash) return;
               state.lastHash = hash;
@@ -1225,11 +1344,12 @@ export function startServer({
             }
           }, 70);
         });
+        state.watcher.on("error", () => state.watcher.close());
       } catch {
         // ignore watcher failure
       }
 
-      watchers.set(absPath, state);
+      watchers.set(key, state);
       entry = state;
     }
 
@@ -1246,7 +1366,7 @@ export function startServer({
         } catch {
           // ignore
         }
-        watchers.delete(absPath);
+        watchers.delete(key);
       }
     };
   }
@@ -1270,6 +1390,7 @@ export function startServer({
           ok: true,
           pid: process.pid,
           version: pkg.version,
+          protocolVersion: DAEMON_PROTOCOL_VERSION,
           clients: totalClients,
           sessions: sessionsById.size,
         })
@@ -1301,18 +1422,20 @@ export function startServer({
           res.end(JSON.stringify({ error: "File not found" }));
           return;
         }
-        const { id, trustTarget, relPath, session } = getOrCreateSession(absFile, {
+        const { id, relPath, session } = getOrCreateSession(absFile, {
           offline: Boolean(reqOffline),
         });
         if (typeof trust === "boolean" && !isSessionOffline(session)) {
-          trustStore.setTrusted(trustTarget, trust);
+          setSessionSecurityLevel(session, trust ? PREVIEW_SECURITY.HTTPS : PREVIEW_SECURITY.DEFAULT);
         }
         const addr = server.address();
         const docPath = `/s/${id}/${relPath}`;
         const previewUrl = `http://127.0.0.1:${addr.port}${docPath}`;
         const appUrl = `http://127.0.0.1:${addr.port}/kate-md-preview?target=${encodeURIComponent(docPath)}`;
         res.writeHead(200, { ...BASE_SECURITY_HEADERS, "Content-Type": "application/json" });
-        res.end(JSON.stringify({ url: previewUrl, appUrl, trusted: isSessionTrusted(session) }));
+        res.end(JSON.stringify({
+          url: previewUrl, appUrl, trusted: getSessionSecurityLevel(session) !== PREVIEW_SECURITY.DEFAULT,
+        }));
       } catch (err) {
         const statusCode = err?.code === "PAYLOAD_TOO_LARGE" ? 413 : 400;
         const headers = {
@@ -1339,11 +1462,15 @@ export function startServer({
       }
       try {
         const body = await readBodyWithLimit(req, MAX_TRUST_BODY_BYTES);
-        const { session: sessionId, trusted } = JSON.parse(body);
+        const { session: sessionId, trusted, level } = JSON.parse(body);
         const session = sessionsById.get(sessionId);
-        if (!session || typeof trusted !== "boolean") {
+        const legacyRequest = level === undefined && typeof trusted === "boolean";
+        const requestedLevel = legacyRequest
+          ? (trusted ? PREVIEW_SECURITY.HTTPS : PREVIEW_SECURITY.DEFAULT)
+          : level;
+        if (!session || !isPreviewSecurityLevel(requestedLevel) || (!legacyRequest && trusted !== undefined)) {
           res.writeHead(400, { ...BASE_SECURITY_HEADERS, "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "Invalid trust request" }));
+          res.end(JSON.stringify({ error: "Invalid preview security request" }));
           return;
         }
         if (isSessionOffline(session)) {
@@ -1351,9 +1478,11 @@ export function startServer({
           res.end(JSON.stringify({ error: "Offline mode enabled" }));
           return;
         }
-        const nextTrusted = trustStore.setTrusted(session.trustTarget, trusted);
+        const nextLevel = setSessionSecurityLevel(session, requestedLevel);
         res.writeHead(200, { ...BASE_SECURITY_HEADERS, "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true, trusted: nextTrusted }));
+        res.end(JSON.stringify(legacyRequest
+          ? { ok: true, trusted: nextLevel !== PREVIEW_SECURITY.DEFAULT }
+          : { ok: true, level: nextLevel }));
       } catch (err) {
         const statusCode = err?.code === "PAYLOAD_TOO_LARGE" ? 413 : 400;
         const headers = {
@@ -1444,7 +1573,7 @@ export function startServer({
         return;
       }
       try {
-        const { html, title, trusted, remoteImages } = readAndRenderFile(
+        const { html, title, securityLevel, remoteImages, blockedRemoteImages } = readAndRenderFile(
           resolved.absPath,
           resolved.session
         );
@@ -1453,7 +1582,10 @@ export function startServer({
           "Content-Type": "application/json; charset=utf-8",
           "Cache-Control": "no-store",
         });
-        res.end(JSON.stringify({ html, title, trusted, remoteImages }));
+        res.end(JSON.stringify({
+          html, title, securityLevel, trusted: securityLevel !== PREVIEW_SECURITY.DEFAULT,
+          remoteImages, blockedRemoteImages,
+        }));
       } catch (err) {
         res.writeHead(500, { ...BASE_SECURITY_HEADERS, "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: err.message }));
@@ -1489,19 +1621,32 @@ export function startServer({
       });
       res.write(": connected\n\n");
 
-      const unsubscribe = subscribeFileWatch(resolved.absPath, res);
-      const keepalive = setInterval(() => {
-        try {
-          res.write(": ping\n\n");
-        } catch {
-          // ignore
+      const unsubscribe = subscribeFileWatch(sessionId, resolved, res);
+      const pageLevel = url.searchParams.get("level");
+      let securityLevel = isPreviewSecurityLevel(pageLevel) ? pageLevel : getSessionSecurityLevel(resolved.session);
+      let lastPing = Date.now();
+      const syncSession = () => {
+        if (!isSessionCurrent(resolved.session)) {
+          res.end();
+          return;
         }
-      }, 25_000);
+        const current = getSessionSecurityLevel(resolved.session);
+        if (current !== securityLevel) {
+          securityLevel = current;
+          res.write("event: update\ndata: {}\n\n");
+        }
+        if (Date.now() - lastPing >= 25_000) {
+          lastPing = Date.now();
+          res.write(": ping\n\n");
+        }
+      };
+      const keepalive = setInterval(syncSession, 2000);
 
-      req.on("close", () => {
+      res.on("close", () => {
         clearInterval(keepalive);
         unsubscribe();
       });
+      syncSession();
       return;
     }
 
@@ -1531,10 +1676,10 @@ export function startServer({
       let targetRel = resolved.relPath;
       let targetEncodedRel = encodedRelPath;
 
-      if (fs.statSync(targetAbs).isDirectory()) {
+      if (resolved.stat.isDirectory()) {
         const readmeRel = encodedRelPath.replace(/\/?$/, "/README.md");
         const readmeResolved = resolveSessionPath(sessionId, readmeRel);
-        if (readmeResolved && !readmeResolved.blocked && fs.statSync(readmeResolved.absPath).isFile()) {
+        if (readmeResolved && !readmeResolved.blocked && readmeResolved.stat.isFile()) {
           targetAbs = readmeResolved.absPath;
           targetRel = readmeResolved.relPath;
           targetEncodedRel = readmeRel;
@@ -1547,7 +1692,7 @@ export function startServer({
 
       if (isMarkdownFile(targetAbs)) {
         try {
-          const { html, title, trusted, remoteImages } = readAndRenderFile(
+          const { html, title, securityLevel, remoteImages, blockedRemoteImages } = readAndRenderFile(
             targetAbs,
             resolved.session
           );
@@ -1561,14 +1706,17 @@ export function startServer({
             port: addr?.port ?? "",
             pid: process.pid,
             csrfToken,
-            trusted,
+            securityLevel,
+            securityPath: resolved.session.trustTarget,
+            singleFile: Boolean(resolved.session.singleFile),
             remoteImages,
+            blockedRemoteImages,
             offlineForced: isSessionOffline(resolved.session),
           });
           res.writeHead(200, {
             ...BASE_SECURITY_HEADERS,
             "Content-Type": "text/html; charset=utf-8",
-            "Content-Security-Policy": buildPreviewCsp({ allowRemoteImages: trusted }),
+            "Content-Security-Policy": buildPreviewCsp(securityLevel),
             "Cache-Control": "no-store",
           });
           res.end(page);
@@ -1586,7 +1734,15 @@ export function startServer({
         return;
       }
 
-      serveStaticFile(res, targetAbs, { sandboxSvg: true });
+      let fd;
+      try {
+        fd = openSessionFile(targetAbs, resolved.session);
+      } catch {
+        res.writeHead(404, BASE_SECURITY_HEADERS);
+        res.end("Not Found");
+        return;
+      }
+      serveStaticFile(res, targetAbs, { sandboxSvg: true, fd });
       return;
     }
 
@@ -1649,9 +1805,10 @@ export function startServer({
         csrfToken,
         trustStore,
         trustFile(absFile, trusted = true) {
-          const { trustTarget, session } = getOrCreateSession(path.resolve(absFile));
+          const { session } = getOrCreateSession(path.resolve(absFile));
           if (isSessionOffline(session)) return false;
-          return trustStore.setTrusted(trustTarget, trusted);
+          const level = trusted ? PREVIEW_SECURITY.HTTPS : PREVIEW_SECURITY.DEFAULT;
+          return setSessionSecurityLevel(session, level) !== PREVIEW_SECURITY.DEFAULT;
         },
         openFile(absFile, opts) {
           const { id, relPath } = getOrCreateSession(path.resolve(absFile), opts);

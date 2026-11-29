@@ -7,8 +7,9 @@
   const csrfMeta = document.querySelector('meta[name="kmp-csrf"]');
   const csrfToken = csrfMeta ? csrfMeta.getAttribute("content") || "" : "";
 
-  let isTrusted = body.dataset.trusted === "true";
+  const securityLevel = body.dataset.securityLevel;
   let remoteImages = Number(body.dataset.remoteImages || "0") || 0;
+  let blockedRemoteImages = Number(body.dataset.blockedRemoteImages || "0") || 0;
   const offlineForced = body.dataset.offlineForced === "true";
 
   // --- Theme switcher (scoped to topbar shell) ---
@@ -74,68 +75,83 @@
     });
   }
 
-  // --- Workspace trust control (hidden on normal docs with no remote images) ---
+  // --- Preview security settings ---
   const trustBtn = topbar ? topbar.querySelector("#trust-btn") : null;
-  const trustLabel = trustBtn ? trustBtn.querySelector("#trust-label") : null;
+  const trustMenu = topbar ? topbar.querySelector("#trust-menu") : null;
 
-  function syncTrustButton() {
-    if (!trustBtn || !trustLabel) return;
-    if (remoteImages <= 0) {
-      trustBtn.hidden = true;
-      return;
-    }
-
-    if (offlineForced) {
-      trustBtn.hidden = false;
-      trustBtn.disabled = true;
-      trustBtn.dataset.state = "offline";
-      trustLabel.textContent = `${remoteImages} remote blocked (offline)`;
-      trustBtn.title = "Offline mode (--offline): remote images are blocked";
-      return;
-    }
-
-    if (isTrusted) {
-      trustBtn.hidden = false;
-      trustBtn.disabled = false;
-      trustBtn.dataset.state = "trusted";
-      trustLabel.textContent = "Trusted";
-      trustBtn.title =
-        "Trusted: HTTPS remote images are allowed (scripts stay blocked). Click to revoke trust.";
-      trustBtn.setAttribute("aria-pressed", "true");
-    } else {
-      trustBtn.hidden = false;
-      trustBtn.disabled = false;
-      trustBtn.dataset.state = "blocked";
-      trustLabel.textContent =
-        remoteImages === 1 ? "1 remote image · Trust" : `${remoteImages} remote images · Trust`;
-      trustBtn.title =
-        "Remote images are blocked by default for privacy. Click to trust and allow HTTPS images.";
-      trustBtn.setAttribute("aria-pressed", "false");
-    }
+  function setTrustMenuOpen(open) {
+    trustMenu.hidden = !open;
+    trustBtn.setAttribute("aria-expanded", String(open));
   }
 
-  if (trustBtn) {
-    trustBtn.addEventListener("click", async () => {
-      if (offlineForced || !sessionId) return;
-      trustBtn.disabled = true;
-      try {
-        const resp = await fetch("/api/trust", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-Preview-Csrf": csrfToken,
-          },
-          body: JSON.stringify({ session: sessionId, trusted: !isTrusted }),
-        });
-        if (resp.ok) {
-          window.location.reload();
+  function syncTrustButton() {
+    if (!trustBtn || !trustMenu) return;
+    trustBtn.hidden = remoteImages === 0 && blockedRemoteImages === 0;
+    trustBtn.disabled = offlineForced;
+    trustBtn.dataset.state = offlineForced ? "offline" : blockedRemoteImages > 0 ? "blocked" : "trusted";
+    trustBtn.title = offlineForced
+      ? "Offline mode (--offline) blocks remote and local HTTP images"
+      : blockedRemoteImages > 0
+        ? `${blockedRemoteImages} image(s) blocked · Preview security settings`
+        : "Preview security settings";
+    if (trustBtn.hidden || offlineForced) setTrustMenuOpen(false);
+  }
+
+  if (trustBtn && trustMenu && !offlineForced) {
+    const options = [...trustMenu.querySelectorAll("button[data-security-level]")];
+    const error = trustMenu.querySelector(".trust-error");
+    let saving = false;
+
+    trustBtn.addEventListener("click", () => {
+      const opening = trustMenu.hidden;
+      setTrustMenuOpen(opening);
+      if (opening) options.find((option) => option.dataset.securityLevel === securityLevel)?.focus();
+    });
+    document.addEventListener("click", (ev) => {
+      if (!trustMenu.hidden && !trustMenu.contains(ev.target) && !trustBtn.contains(ev.target)) {
+        setTrustMenuOpen(false);
+      }
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && !trustMenu.hidden) {
+        ev.preventDefault();
+        setTrustMenuOpen(false);
+        trustBtn.focus();
+      }
+    });
+    for (const option of options) {
+      option.addEventListener("click", async () => {
+        const level = option.dataset.securityLevel;
+        if (saving || !sessionId) return;
+        if (level === securityLevel) {
+          setTrustMenuOpen(false);
+          trustBtn.focus();
           return;
         }
-      } catch {
-        // ignore
-      }
-      trustBtn.disabled = false;
-    });
+        saving = true;
+        trustMenu.setAttribute("aria-busy", "true");
+        if (error) error.hidden = true;
+        try {
+          const resp = await fetch("/api/trust", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Preview-Csrf": csrfToken,
+            },
+            body: JSON.stringify({ session: sessionId, level }),
+          });
+          if (resp.ok) {
+            window.location.reload();
+            return;
+          }
+        } catch {
+          // Show the same save failure as a rejected response.
+        }
+        saving = false;
+        trustMenu.setAttribute("aria-busy", "false");
+        if (error) error.hidden = false;
+      });
+    }
   }
   syncTrustButton();
 
@@ -387,7 +403,7 @@
   });
 
   document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && outlinePanel && !outlinePanel.hidden) {
+    if (ev.key === "Escape" && !ev.defaultPrevented && outlinePanel && !outlinePanel.hidden) {
       setOutlineOpen(false);
     }
   });
@@ -440,7 +456,7 @@
         const resp = await fetch(fragmentUrl, { cache: "no-store" });
         if (!resp.ok) return;
         const data = await resp.json();
-        if (typeof data.trusted === "boolean" && data.trusted !== isTrusted) {
+        if (data.securityLevel !== securityLevel) {
           window.location.reload();
           return;
         }
@@ -448,6 +464,9 @@
         if (data.title) document.title = data.title + " — Markdown Preview";
         if (typeof data.remoteImages === "number") {
           remoteImages = data.remoteImages;
+        }
+        if (typeof data.blockedRemoteImages === "number") {
+          blockedRemoteImages = data.blockedRemoteImages;
         }
         syncTrustButton();
         Array.from(article.querySelectorAll("details")).forEach((d, i) => {

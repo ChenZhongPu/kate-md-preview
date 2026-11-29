@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { isPreviewSecurityLevel, PREVIEW_SECURITY } from "./preview-security.mjs";
 
 export function getTrustFilePath({
   platform = process.platform,
@@ -33,6 +34,18 @@ export function canonicalizePath(targetPath) {
 
 export const canonicalizeDir = canonicalizePath;
 
+export function getPathIdentity(canonicalPath) {
+  try {
+    if (fs.realpathSync(canonicalPath) !== canonicalPath) return null;
+    const stat = fs.lstatSync(canonicalPath, { bigint: true });
+    if (!stat.isDirectory() && !stat.isFile()) return null;
+    // Creation time distinguishes reused inode numbers where the filesystem provides it.
+    return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+  } catch {
+    return null;
+  }
+}
+
 export function writeFileAtomic0600(filePath, content) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -61,57 +74,109 @@ export function writeFileAtomic0600(filePath, content) {
 }
 
 export function createTrustStore({ filePath = getTrustFilePath(), persist = true } = {}) {
-  const trustedPaths = new Set();
+  // Legacy path-only grants require fresh approval. Independent records let
+  // writers grant or revoke one path without reading and rewriting other grants.
+  const storeDir = persist && filePath ? `${filePath}.d` : null;
+  const memory = new Map();
 
-  function load() {
-    trustedPaths.clear();
-    if (!persist || !filePath || !fs.existsSync(filePath)) return;
+  function recordName(canonicalPath) {
+    return `${crypto.createHash("sha256").update(canonicalPath).digest("hex")}.json`;
+  }
+
+  function readRecord(name) {
     try {
-      const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
-      const entries = Array.isArray(raw?.trustedPaths)
-        ? raw.trustedPaths
-        : Array.isArray(raw?.trustedDirs)
-          ? raw.trustedDirs
-          : [];
-      for (const entry of entries) {
-        if (typeof entry === "string" && entry.trim()) {
-          trustedPaths.add(canonicalizePath(entry));
-        }
-      }
+      return JSON.parse(fs.readFileSync(path.join(storeDir, name), "utf8"));
     } catch {
-      // Ignore corrupt trust store and default to untrusted
+      return null;
     }
   }
 
-  function save() {
-    if (!persist || !filePath) return;
-    const payload = JSON.stringify(
-      { version: 1, trustedPaths: Array.from(trustedPaths).sort() },
-      null,
-      2
-    );
-    writeFileAtomic0600(filePath, `${payload}\n`);
+  function recordLevel(record) {
+    if (!record) return PREVIEW_SECURITY.DEFAULT;
+    // Identity-bound grants from before the security menu allowed HTTPS only.
+    if (record.level === undefined) return PREVIEW_SECURITY.HTTPS;
+    return isPreviewSecurityLevel(record.level) ? record.level : PREVIEW_SECURITY.DEFAULT;
   }
 
-  load();
+  function getSecurityLevel(targetPath, expectedIdentity) {
+    const canonical = expectedIdentity === undefined ? canonicalizePath(targetPath) : targetPath;
+    const identity = getPathIdentity(canonical);
+    if (!identity || (expectedIdentity !== undefined && identity !== expectedIdentity)) {
+      return PREVIEW_SECURITY.DEFAULT;
+    }
+    const record = storeDir ? readRecord(recordName(canonical)) : memory.get(canonical);
+    return record?.path === canonical && record.identity === identity
+      ? recordLevel(record)
+      : PREVIEW_SECURITY.DEFAULT;
+  }
+
+  function setSecurityLevel(targetPath, level, expectedIdentity) {
+    if (!isPreviewSecurityLevel(level)) throw new Error("Invalid preview security level.");
+    const trusted = level !== PREVIEW_SECURITY.DEFAULT;
+    const canonical = expectedIdentity === undefined ? canonicalizePath(targetPath) : targetPath;
+    const identity = getPathIdentity(canonical);
+    if ((trusted && !identity) || (expectedIdentity !== undefined && identity !== expectedIdentity)) {
+      throw new Error("Trust target changed or is unavailable. Reopen the preview to change security settings.");
+    }
+    const record = { path: canonical, identity, level };
+    if (!storeDir) {
+      if (trusted) memory.set(canonical, record);
+      else memory.delete(canonical);
+      return level;
+    }
+
+    const recordPath = path.join(storeDir, recordName(canonical));
+    if (trusted) {
+      writeFileAtomic0600(recordPath, `${JSON.stringify(record)}\n`);
+    } else {
+      try {
+        fs.unlinkSync(recordPath);
+      } catch (err) {
+        if (err.code !== "ENOENT") throw err;
+      }
+    }
+    return level;
+  }
 
   return {
     filePath,
-    isTrusted(targetPath) {
-      return trustedPaths.has(canonicalizePath(targetPath));
+    getSecurityLevel,
+    setSecurityLevel,
+    isTrusted(targetPath, expectedIdentity) {
+      return getSecurityLevel(targetPath, expectedIdentity) !== PREVIEW_SECURITY.DEFAULT;
     },
-    setTrusted(targetPath, trusted) {
-      const canonical = canonicalizePath(targetPath);
-      if (trusted) {
-        trustedPaths.add(canonical);
-      } else {
-        trustedPaths.delete(canonical);
-      }
-      save();
-      return trustedPaths.has(canonical);
+    setTrusted(targetPath, trusted, expectedIdentity) {
+      const level = trusted ? PREVIEW_SECURITY.HTTPS : PREVIEW_SECURITY.DEFAULT;
+      return setSecurityLevel(targetPath, level, expectedIdentity) !== PREVIEW_SECURITY.DEFAULT;
     },
     list() {
-      return Array.from(trustedPaths).sort();
+      let records = memory;
+      if (storeDir) {
+        let names;
+        try {
+          names = fs.readdirSync(storeDir);
+        } catch {
+          return [];
+        }
+        records = new Map();
+        for (const name of names) {
+          if (!/^[0-9a-f]{64}\.json$/.test(name)) continue;
+          const record = readRecord(name);
+          if (
+            typeof record?.path === "string" &&
+            typeof record.identity === "string" &&
+            recordName(record.path) === name
+          ) {
+            records.set(record.path, record);
+          }
+        }
+      }
+      return [...records]
+        .filter(([canonical, record]) =>
+          recordLevel(record) !== PREVIEW_SECURITY.DEFAULT && getPathIdentity(canonical) === record.identity
+        )
+        .map(([canonical]) => canonical)
+        .sort();
     },
   };
 }

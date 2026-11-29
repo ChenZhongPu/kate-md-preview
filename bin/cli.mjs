@@ -4,7 +4,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
-import { getStateFilePath, startServer } from "../src/server.mjs";
+import { DAEMON_PROTOCOL_VERSION, getStateFilePath, startServer } from "../src/server.mjs";
 import { createTrustStore } from "../src/trust.mjs";
 import { installKateTools, isEphemeralNpxPath, uninstallKateTools } from "../src/kate.mjs";
 import { installSystemMenu, uninstallSystemMenu } from "../src/menu.mjs";
@@ -42,7 +42,7 @@ function printHelp() {
     opt("--app[=TARGET]", `Open in an app window (Chromium ${arrow} Firefox ${arrow} Safari)`),
     `  ${"".padEnd(18)}${out.dim("Targets: auto, chrome, chromium, edge, brave, firefox, safari")}`,
     opt("--browser", "Open in the system default browser (default)"),
-    opt("--trust", "Trust this file's folder to allow HTTPS remote images"),
+    opt("--trust", "Set preview security to Allow HTTPS for the scope"),
     opt("--offline", "Force block all remote images for this session"),
     opt("--no-open", "Start server and print raw preview URL without opening"),
     opt("-f, --foreground", "Run server in the foreground (Ctrl+C to stop)"),
@@ -85,28 +85,30 @@ function readState() {
 async function fetchHealth(state) {
   if (!state || !state.port) return null;
   try {
-    const controller = new AbortController();
-    const t = setTimeout(() => controller.abort(), 800);
     const resp = await fetch(`http://127.0.0.1:${state.port}/health`, {
-      signal: controller.signal,
+      signal: AbortSignal.timeout(800),
+      redirect: "error",
     });
-    clearTimeout(t);
     if (!resp.ok) return null;
     const data = await resp.json();
-    return data?.ok ? data : null;
+    return data?.ok && data.pid === state.pid ? data : null;
   } catch {
     return null;
   }
+}
+
+function isCompatibleDaemon(health) {
+  return health?.version === pkg.version && health.protocolVersion === DAEMON_PROTOCOL_VERSION;
 }
 
 async function ensureServer() {
   const existing = readState();
   const health = await fetchHealth(existing);
   if (health) {
-    if (health.version === pkg.version) {
+    if (isCompatibleDaemon(health)) {
       return existing;
     }
-    // Package was upgraded while an older daemon was still running; restart cleanly.
+    // Restart an older package or an incompatible daemon protocol.
     if (existing?.pid) {
       try {
         process.kill(existing.pid, "SIGTERM");
@@ -121,13 +123,6 @@ async function ensureServer() {
     }
   }
 
-  const stateFile = getStateFilePath();
-  try {
-    if (fs.existsSync(stateFile)) fs.unlinkSync(stateFile);
-  } catch {
-    // ignore
-  }
-
   const child = spawn(process.execPath, [SERVER_SCRIPT], {
     detached: true,
     stdio: "ignore",
@@ -140,7 +135,7 @@ async function ensureServer() {
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 80));
     const state = readState();
-    if (await fetchHealth(state)) {
+    if (isCompatibleDaemon(await fetchHealth(state))) {
       return state;
     }
   }

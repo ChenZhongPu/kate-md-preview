@@ -6,6 +6,7 @@ import hljs from "highlight.js";
 import katex from "katex";
 import sanitizeHtml from "sanitize-html";
 import { render as peleRender } from "pele";
+import { LOOPBACK_IMAGE_HOSTS, PREVIEW_SECURITY } from "./preview-security.mjs";
 
 const PELE_LIMITS = {
   limit: 20_000,
@@ -51,6 +52,7 @@ const RESERVED_SHELL_IDS = new Set([
   "server-meta-pill",
   "trust-btn",
   "trust-label",
+  "trust-menu",
   "zoom-control",
   "zoom-out",
   "zoom-reset",
@@ -109,12 +111,26 @@ function isSafeLinkHref(raw) {
 
 function classifyImageSrc(raw) {
   const trimmed = String(raw || "").trim();
-  if (!trimmed) return { kind: "invalid" };
-  if (/^https:\/\//i.test(trimmed)) return { kind: "remote-https", value: trimmed };
-  if (/^http:\/\//i.test(trimmed) || trimmed.startsWith("//")) return { kind: "remote-insecure", value: trimmed };
   if (/^data:/i.test(trimmed)) {
     return SAFE_DATA_IMAGE_RE.test(trimmed) ? { kind: "data-safe", value: trimmed } : { kind: "invalid" };
   }
+  if (!trimmed || /[\\\u0000-\u001f\u007f]/.test(trimmed)) return { kind: "invalid" };
+  if (/^https:\/\//i.test(trimmed)) return { kind: "remote-https", value: trimmed };
+  if (/^http:\/\//i.test(trimmed)) {
+    const host = /^http:\/\/([^:/?#]+)/i.exec(trimmed)?.[1].toLowerCase();
+    if (LOOPBACK_IMAGE_HOSTS.includes(host)) {
+      try {
+        const url = new URL(trimmed);
+        if (url.hostname === host && !url.username && !url.password) {
+          return { kind: "local-http", value: url.href };
+        }
+      } catch {
+        // Invalid URLs are blocked below.
+      }
+    }
+    return { kind: "remote-insecure" };
+  }
+  if (trimmed.startsWith("//")) return { kind: "remote-insecure" };
   if (ANY_SCHEME_RE.test(trimmed)) return { kind: "invalid" };
   return { kind: "local", value: trimmed };
 }
@@ -415,9 +431,15 @@ function createMarkdownRenderer() {
 
 const md = createMarkdownRenderer();
 
-function sanitizeRenderedHtml(rawHtml, { slotNonce, allowRemoteImages }) {
+function sanitizeRenderedHtml(rawHtml, { slotNonce, securityLevel }) {
   const slotPrefix = `${slotNonce}-`;
   const countPrefix = `${slotNonce}:`;
+  const allowLocalHttp = securityLevel === PREVIEW_SECURITY.LOCAL_HTTP;
+  const allowHttps = allowLocalHttp || securityLevel === PREVIEW_SECURITY.HTTPS;
+
+  function isAllowedNetworkImage(kind) {
+    return (kind === "remote-https" && allowHttps) || (kind === "local-http" && allowLocalHttp);
+  }
 
   function applySafeId(attribs) {
     if (attribs.id) {
@@ -468,7 +490,7 @@ function sanitizeRenderedHtml(rawHtml, { slotNonce, allowRemoteImages }) {
     },
     allowedSchemes: ["http", "https", "mailto"],
     allowedSchemesByTag: {
-      img: ["https", "data"],
+      img: allowLocalHttp ? ["http", "https", "data"] : ["https", "data"],
     },
     allowProtocolRelative: false,
     disallowedTagsMode: "discard",
@@ -502,38 +524,32 @@ function sanitizeRenderedHtml(rawHtml, { slotNonce, allowRemoteImages }) {
         const next = { ...attribs };
         delete next["data-kmp-rm"];
         delete next["data-kmp-blk"];
+        // A <picture> uses the fallback <img>'s policy for its <source> images.
+        next.referrerpolicy = "no-referrer";
         const info = classifyImageSrc(next.src);
-        if (info.kind === "remote-https") {
-          if (!allowRemoteImages) {
-            const label = next.alt ? `Remote image blocked: ${next.alt}` : "Remote image blocked";
+        const selectable = info.kind === "remote-https" || info.kind === "local-http";
+        if (selectable || info.kind === "remote-insecure") {
+          if (!isAllowedNetworkImage(info.kind)) {
+            const message = info.kind === "remote-insecure" ? "Insecure HTTP image blocked" : "Remote image blocked";
+            const hint = {
+              "remote-https": "Choose Allow HTTPS in Preview Security to load this image",
+              "local-http": "Choose Allow Local HTTP in Preview Security to load this image",
+              "remote-insecure": "HTTP images are only supported from localhost or 127.0.0.1",
+            }[info.kind];
             return {
               tagName: "span",
               attribs: {
                 class: "kmp-blocked-img",
                 "data-remote-blocked": "true",
-                "data-kmp-rm": `${countPrefix}1`,
+                ...(selectable ? { "data-kmp-rm": `${countPrefix}1` } : {}),
                 "data-kmp-blk": `${countPrefix}1`,
-                title: "Remote image blocked for privacy — click Trust in the topbar to allow HTTPS images",
+                title: hint,
               },
-              text: label,
+              text: next.alt ? `${message}: ${next.alt}` : message,
             };
           }
           next.src = info.value;
-          next.referrerpolicy = "no-referrer";
           next["data-kmp-rm"] = `${countPrefix}1`;
-        } else if (info.kind === "remote-insecure") {
-          // Block insecure plain HTTP remote images (matches VS Code Strict)
-          const label = next.alt ? `Insecure HTTP image blocked: ${next.alt}` : "Insecure HTTP image blocked";
-          return {
-            tagName: "span",
-            attribs: {
-              class: "kmp-blocked-img",
-              "data-remote-blocked": "true",
-              "data-kmp-blk": `${countPrefix}1`,
-              title: "Insecure HTTP image blocked — only HTTPS remote images are allowed in trusted folders",
-            },
-            text: label,
-          };
         } else if (info.kind === "invalid") {
           delete next.src;
         }
@@ -546,14 +562,14 @@ function sanitizeRenderedHtml(rawHtml, { slotNonce, allowRemoteImages }) {
         if (next.srcset) {
           const candidates = next.srcset.split(",").map((s) => s.trim()).filter(Boolean);
           const safe = [];
-          let srcRemoteHttps = 0;
+          let srcRemote = 0;
           let srcBlocked = 0;
           for (const entry of candidates) {
             const [urlPart, ...rest] = entry.split(/\s+/);
             const info = classifyImageSrc(urlPart);
-            if (info.kind === "remote-https") {
-              srcRemoteHttps++;
-              if (allowRemoteImages) safe.push([info.value, ...rest].join(" "));
+            if (info.kind === "remote-https" || info.kind === "local-http") {
+              srcRemote++;
+              if (isAllowedNetworkImage(info.kind)) safe.push([info.value, ...rest].join(" "));
               else srcBlocked++;
             } else if (info.kind === "remote-insecure") {
               srcBlocked++;
@@ -563,7 +579,7 @@ function sanitizeRenderedHtml(rawHtml, { slotNonce, allowRemoteImages }) {
           }
           if (safe.length > 0) next.srcset = safe.join(", ");
           else delete next.srcset;
-          if (srcRemoteHttps > 0) next["data-kmp-rm"] = `${countPrefix}${srcRemoteHttps}`;
+          if (srcRemote > 0) next["data-kmp-rm"] = `${countPrefix}${srcRemote}`;
           if (srcBlocked > 0) next["data-kmp-blk"] = `${countPrefix}${srcBlocked}`;
         }
         return { tagName, attribs: next };
@@ -627,7 +643,10 @@ function sanitizeRenderedHtml(rawHtml, { slotNonce, allowRemoteImages }) {
   return { clean, remoteImages, blockedRemoteImages };
 }
 
-export function renderMarkdown(source, { allowRemoteImages = false } = {}) {
+export function renderMarkdown(source, {
+  allowRemoteImages = false,
+  securityLevel = allowRemoteImages ? PREVIEW_SECURITY.HTTPS : PREVIEW_SECURITY.DEFAULT,
+} = {}) {
   const slotNonce = crypto.randomBytes(12).toString("hex");
   const env = {
     __slotNonce: slotNonce,
@@ -637,7 +656,7 @@ export function renderMarkdown(source, { allowRemoteImages = false } = {}) {
   const rawHtml = md.render(source, env);
   const { clean, remoteImages, blockedRemoteImages } = sanitizeRenderedHtml(rawHtml, {
     slotNonce,
-    allowRemoteImages,
+    securityLevel,
   });
 
   const slotRe = new RegExp(
