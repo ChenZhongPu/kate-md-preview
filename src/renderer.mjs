@@ -41,6 +41,41 @@ const ALLOWED_TAGS = [
   "svg", "path",
 ];
 
+const RESERVED_SHELL_IDS = new Set([
+  "gh-css-light",
+  "gh-css-dark",
+  "hljs-css-light",
+  "hljs-css-dark",
+  "status-dot",
+  "meta-toggle",
+  "server-meta-pill",
+  "trust-btn",
+  "trust-label",
+  "zoom-control",
+  "zoom-out",
+  "zoom-reset",
+  "zoom-in",
+  "width-toggle",
+  "theme-switch",
+  "page-layout",
+  "markdown-body",
+  "outline-toggle",
+  "outline-panel",
+  "outline-count",
+  "outline-close",
+  "outline-nav",
+]);
+
+function sanitizeDomId(rawId) {
+  const id = String(rawId || "").trim();
+  if (!id) return "";
+  const lower = id.toLowerCase();
+  if (RESERVED_SHELL_IDS.has(lower) || lower.startsWith("kmp-")) {
+    return `user-content-${id}`;
+  }
+  return id;
+}
+
 function escapeHtml(str) {
   return String(str)
     .replace(/&/g, "&amp;")
@@ -90,6 +125,7 @@ function sanitizePeleSvg(svg) {
     .replace(/<script\b[\s\S]*?<\/script>/gi, "")
     .replace(/<foreignObject\b[\s\S]*?<\/foreignObject>/gi, "")
     .replace(/<(?:iframe|object|embed)\b[\s\S]*?(?:<\/(?:iframe|object|embed)>|\/>)/gi, "")
+    .replace(/<\/?(?:script|foreignObject|iframe|object|embed)\b[^>]*>/gi, "")
     .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
     .replace(/\b(?:xlink:)?href\s*=\s*(?:"\s*(?:javascript|vbscript|data):[^"]*"|'\s*(?:javascript|vbscript|data):[^']*')/gi, "");
 }
@@ -292,7 +328,8 @@ function headingAnchorsPlugin(md) {
       if (!env.__slugCounts) env.__slugCounts = new Map();
       const count = env.__slugCounts.get(baseSlug) || 0;
       env.__slugCounts.set(baseSlug, count + 1);
-      const slug = count === 0 ? baseSlug : `${baseSlug}-${count}`;
+      const rawSlug = count === 0 ? baseSlug : `${baseSlug}-${count}`;
+      const slug = sanitizeDomId(rawSlug);
 
       tokens[idx].attrSet("id", slug);
       if (!env.__firstTitle && tokens[idx].tag === "h1" && plainText.trim()) {
@@ -379,18 +416,36 @@ function createMarkdownRenderer() {
 const md = createMarkdownRenderer();
 
 function sanitizeRenderedHtml(rawHtml, { slotNonce, allowRemoteImages }) {
-  let remoteImages = 0;
-  let blockedRemoteImages = 0;
   const slotPrefix = `${slotNonce}-`;
+  const countPrefix = `${slotNonce}:`;
 
-  const clean = sanitizeHtml(rawHtml, {
+  function applySafeId(attribs) {
+    if (attribs.id) {
+      attribs.id = sanitizeDomId(attribs.id);
+    }
+    if (attribs.name) {
+      attribs.name = sanitizeDomId(attribs.name);
+    }
+    return attribs;
+  }
+
+  function idSanitizerTransform(tagName, attribs) {
+    const next = applySafeId({ ...attribs });
+    return { tagName, attribs: next };
+  }
+
+  const sanitized = sanitizeHtml(rawHtml, {
     allowedTags: ALLOWED_TAGS,
     allowedAttributes: {
       a: ["href", "id", "name", "title", "target", "rel"],
-      img: ["src", "alt", "title", "width", "height", "align", "loading", "decoding", "class", "referrerpolicy"],
-      source: ["srcset", "media", "type"],
+      img: [
+        "src", "alt", "title", "width", "height", "align",
+        "loading", "decoding", "class", "referrerpolicy",
+        "data-kmp-rm", "data-kmp-blk",
+      ],
+      source: ["srcset", "media", "type", "data-kmp-rm", "data-kmp-blk"],
       div: ["align", "id", "class", "data-kmp-slot"],
-      span: ["class", "title", "data-kmp-slot", "data-remote-blocked"],
+      span: ["class", "title", "data-kmp-slot", "data-remote-blocked", "data-kmp-rm", "data-kmp-blk"],
       p: ["align", "id", "class"],
       h1: ["id", "align"],
       h2: ["id", "align"],
@@ -431,7 +486,7 @@ function sanitizeRenderedHtml(rawHtml, { slotNonce, allowRemoteImages }) {
     },
     transformTags: {
       a(tagName, attribs) {
-        const next = { ...attribs };
+        const next = applySafeId({ ...attribs });
         if (next.href && !isSafeLinkHref(next.href)) {
           delete next.href;
         }
@@ -445,17 +500,19 @@ function sanitizeRenderedHtml(rawHtml, { slotNonce, allowRemoteImages }) {
       },
       img(tagName, attribs) {
         const next = { ...attribs };
+        delete next["data-kmp-rm"];
+        delete next["data-kmp-blk"];
         const info = classifyImageSrc(next.src);
         if (info.kind === "remote-https") {
-          remoteImages++;
           if (!allowRemoteImages) {
-            blockedRemoteImages++;
             const label = next.alt ? `Remote image blocked: ${next.alt}` : "Remote image blocked";
             return {
               tagName: "span",
               attribs: {
                 class: "kmp-blocked-img",
                 "data-remote-blocked": "true",
+                "data-kmp-rm": `${countPrefix}1`,
+                "data-kmp-blk": `${countPrefix}1`,
                 title: "Remote image blocked for privacy — click Trust in the topbar to allow HTTPS images",
               },
               text: label,
@@ -463,15 +520,16 @@ function sanitizeRenderedHtml(rawHtml, { slotNonce, allowRemoteImages }) {
           }
           next.src = info.value;
           next.referrerpolicy = "no-referrer";
+          next["data-kmp-rm"] = `${countPrefix}1`;
         } else if (info.kind === "remote-insecure") {
           // Block insecure plain HTTP remote images (matches VS Code Strict)
-          blockedRemoteImages++;
           const label = next.alt ? `Insecure HTTP image blocked: ${next.alt}` : "Insecure HTTP image blocked";
           return {
             tagName: "span",
             attribs: {
               class: "kmp-blocked-img",
               "data-remote-blocked": "true",
+              "data-kmp-blk": `${countPrefix}1`,
               title: "Insecure HTTP image blocked — only HTTPS remote images are allowed in trusted folders",
             },
             text: label,
@@ -483,24 +541,30 @@ function sanitizeRenderedHtml(rawHtml, { slotNonce, allowRemoteImages }) {
       },
       source(tagName, attribs) {
         const next = { ...attribs };
+        delete next["data-kmp-rm"];
+        delete next["data-kmp-blk"];
         if (next.srcset) {
           const candidates = next.srcset.split(",").map((s) => s.trim()).filter(Boolean);
           const safe = [];
+          let srcRemoteHttps = 0;
+          let srcBlocked = 0;
           for (const entry of candidates) {
             const [urlPart, ...rest] = entry.split(/\s+/);
             const info = classifyImageSrc(urlPart);
             if (info.kind === "remote-https") {
-              remoteImages++;
+              srcRemoteHttps++;
               if (allowRemoteImages) safe.push([info.value, ...rest].join(" "));
-              else blockedRemoteImages++;
+              else srcBlocked++;
             } else if (info.kind === "remote-insecure") {
-              blockedRemoteImages++;
+              srcBlocked++;
             } else if (info.kind === "local" || info.kind === "data-safe") {
               safe.push(entry);
             }
           }
           if (safe.length > 0) next.srcset = safe.join(", ");
           else delete next.srcset;
+          if (srcRemoteHttps > 0) next["data-kmp-rm"] = `${countPrefix}${srcRemoteHttps}`;
+          if (srcBlocked > 0) next["data-kmp-blk"] = `${countPrefix}${srcBlocked}`;
         }
         return { tagName, attribs: next };
       },
@@ -515,7 +579,7 @@ function sanitizeRenderedHtml(rawHtml, { slotNonce, allowRemoteImages }) {
         return { tagName, attribs: next };
       },
       div(tagName, attribs) {
-        const next = { ...attribs };
+        const next = applySafeId({ ...attribs });
         if (next["data-kmp-slot"] && !next["data-kmp-slot"].startsWith(slotPrefix)) {
           delete next["data-kmp-slot"];
         }
@@ -526,11 +590,39 @@ function sanitizeRenderedHtml(rawHtml, { slotNonce, allowRemoteImages }) {
         if (next["data-kmp-slot"] && !next["data-kmp-slot"].startsWith(slotPrefix)) {
           delete next["data-kmp-slot"];
         }
+        if (next["data-kmp-rm"] && !next["data-kmp-rm"].startsWith(countPrefix)) {
+          delete next["data-kmp-rm"];
+        }
+        if (next["data-kmp-blk"] && !next["data-kmp-blk"].startsWith(countPrefix)) {
+          delete next["data-kmp-blk"];
+        }
         return { tagName, attribs: next };
       },
+      p: idSanitizerTransform,
+      h1: idSanitizerTransform,
+      h2: idSanitizerTransform,
+      h3: idSanitizerTransform,
+      h4: idSanitizerTransform,
+      h5: idSanitizerTransform,
+      h6: idSanitizerTransform,
     },
     allowedStyles: {},
   });
+
+  // Count only remote/blocked markers that survived parent tag filtering, then strip internal markers
+  let remoteImages = 0;
+  let blockedRemoteImages = 0;
+  const rmAttrRe = new RegExp(`\\s+data-kmp-rm="${slotNonce}:(\\d+)"`, "g");
+  const blkAttrRe = new RegExp(`\\s+data-kmp-blk="${slotNonce}:(\\d+)"`, "g");
+  const clean = sanitized
+    .replace(rmAttrRe, (_m, n) => {
+      remoteImages += Number(n);
+      return "";
+    })
+    .replace(blkAttrRe, (_m, n) => {
+      blockedRemoteImages += Number(n);
+      return "";
+    });
 
   return { clean, remoteImages, blockedRemoteImages };
 }

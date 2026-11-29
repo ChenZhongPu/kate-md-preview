@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -21,8 +22,8 @@ export function getTrustFilePath({
   return path.join(configRoot, "kate-md-preview", "trusted.json");
 }
 
-export function canonicalizeDir(dirPath) {
-  const abs = path.resolve(dirPath);
+export function canonicalizePath(targetPath) {
+  const abs = path.resolve(targetPath);
   try {
     return fs.realpathSync(abs);
   } catch {
@@ -30,19 +31,51 @@ export function canonicalizeDir(dirPath) {
   }
 }
 
+export const canonicalizeDir = canonicalizePath;
+
+export function writeFileAtomic0600(filePath, content) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`
+  );
+  try {
+    fs.writeFileSync(tmpPath, content, { mode: 0o600 });
+    if (process.platform !== "win32") {
+      try {
+        fs.chmodSync(tmpPath, 0o600);
+      } catch {
+        // ignore chmod failures on non-POSIX filesystems
+      }
+    }
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
 export function createTrustStore({ filePath = getTrustFilePath(), persist = true } = {}) {
-  const trustedDirs = new Set();
+  const trustedPaths = new Set();
 
   function load() {
-    trustedDirs.clear();
+    trustedPaths.clear();
     if (!persist || !filePath || !fs.existsSync(filePath)) return;
     try {
       const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
-      if (Array.isArray(raw?.trustedDirs)) {
-        for (const entry of raw.trustedDirs) {
-          if (typeof entry === "string" && entry.trim()) {
-            trustedDirs.add(canonicalizeDir(entry));
-          }
+      const entries = Array.isArray(raw?.trustedPaths)
+        ? raw.trustedPaths
+        : Array.isArray(raw?.trustedDirs)
+          ? raw.trustedDirs
+          : [];
+      for (const entry of entries) {
+        if (typeof entry === "string" && entry.trim()) {
+          trustedPaths.add(canonicalizePath(entry));
         }
       }
     } catch {
@@ -52,35 +85,33 @@ export function createTrustStore({ filePath = getTrustFilePath(), persist = true
 
   function save() {
     if (!persist || !filePath) return;
-    const dir = path.dirname(filePath);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const payload = JSON.stringify(
-      { version: 1, trustedDirs: Array.from(trustedDirs).sort() },
+      { version: 1, trustedPaths: Array.from(trustedPaths).sort() },
       null,
       2
     );
-    fs.writeFileSync(filePath, `${payload}\n`, { mode: 0o600 });
+    writeFileAtomic0600(filePath, `${payload}\n`);
   }
 
   load();
 
   return {
     filePath,
-    isTrusted(dirPath) {
-      return trustedDirs.has(canonicalizeDir(dirPath));
+    isTrusted(targetPath) {
+      return trustedPaths.has(canonicalizePath(targetPath));
     },
-    setTrusted(dirPath, trusted) {
-      const canonical = canonicalizeDir(dirPath);
+    setTrusted(targetPath, trusted) {
+      const canonical = canonicalizePath(targetPath);
       if (trusted) {
-        trustedDirs.add(canonical);
+        trustedPaths.add(canonical);
       } else {
-        trustedDirs.delete(canonical);
+        trustedPaths.delete(canonical);
       }
       save();
-      return trustedDirs.has(canonical);
+      return trustedPaths.has(canonical);
     },
     list() {
-      return Array.from(trustedDirs).sort();
+      return Array.from(trustedPaths).sort();
     },
   };
 }

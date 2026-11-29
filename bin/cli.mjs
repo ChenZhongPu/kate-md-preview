@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { getStateFilePath, startServer } from "../src/server.mjs";
+import { createTrustStore } from "../src/trust.mjs";
 import { installKateTools, isEphemeralNpxPath, uninstallKateTools } from "../src/kate.mjs";
 import { installSystemMenu, uninstallSystemMenu } from "../src/menu.mjs";
 import { normalizeAppMode, openPreviewUrl } from "../src/browser.mjs";
@@ -347,6 +348,7 @@ async function main() {
     const instance = await startServer({
       writeState: false,
       idleTimeoutMs: 0,
+      trustStore: createTrustStore({ persist: true }),
       offline: offlineMode,
     });
     if (trustFolder && !offlineMode) {

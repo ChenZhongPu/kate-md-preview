@@ -1,12 +1,13 @@
 import http from "node:http";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { renderMarkdown } from "./renderer.mjs";
 import { getCacheRoot } from "./browser.mjs";
-import { canonicalizeDir, createTrustStore } from "./trust.mjs";
+import { canonicalizePath, createTrustStore, writeFileAtomic0600 } from "./trust.mjs";
 
 const require = createRequire(import.meta.url);
 const pkg = require("../package.json");
@@ -57,13 +58,9 @@ const SAFE_STATIC_EXTS = new Set([
   ".svg", ".mp4", ".webm", ".ogg", ".mp3", ".wav", ".pdf",
 ]);
 
-const SENSITIVE_DIR_SEGMENTS = new Set([
-  ".git", ".ssh", ".gnupg", ".aws", ".kube", ".docker", ".npm",
-]);
+const ALLOWED_DOT_SEGMENTS = new Set([".github"]);
 
 const SENSITIVE_FILE_PATTERNS = [
-  /^\.env(?:\..+)?$/i,
-  /^\.(?:npmrc|pypirc|netrc|htpasswd)$/i,
   /^id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?$/i,
   /\.(?:pem|key|p12|pfx|kdbx|jks)$/i,
 ];
@@ -76,7 +73,9 @@ function isSensitiveRelPath(relPath) {
   const segments = relPath.split(/[\\/]/).filter(Boolean);
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
-    if (SENSITIVE_DIR_SEGMENTS.has(seg.toLowerCase())) return true;
+    const lower = seg.toLowerCase();
+    // Block all hidden dotfiles/dot-directories inside a session except .github
+    if (seg.startsWith(".") && !ALLOWED_DOT_SEGMENTS.has(lower)) return true;
     if (i === segments.length - 1) {
       if (SENSITIVE_FILE_PATTERNS.some((re) => re.test(seg))) return true;
     }
@@ -84,18 +83,52 @@ function isSensitiveRelPath(relPath) {
   return false;
 }
 
-function findSessionRoot(absFile) {
-  const dir = path.dirname(absFile);
-  let cur = dir;
+export function getDefaultRestrictedDirs({
+  homeDir = os.homedir(),
+  tmpDir = os.tmpdir(),
+} = {}) {
+  const dirs = new Set();
+  const candidates = [
+    homeDir,
+    tmpDir,
+    path.parse(homeDir).root,
+    path.parse(tmpDir).root,
+    path.join(homeDir, "Downloads"),
+    path.join(homeDir, "Desktop"),
+    path.join(homeDir, "Public"),
+  ];
+  for (const candidate of candidates) {
+    if (candidate) dirs.add(canonicalizePath(candidate));
+  }
+  return dirs;
+}
+
+function resolveSessionScope(absFile, restrictedDirs) {
+  const realFile = canonicalizePath(absFile);
+  const fsRoot = path.parse(realFile).root;
+  const parentDir = canonicalizePath(path.dirname(realFile));
+
+  let cur = parentDir;
   for (let i = 0; i < 20; i++) {
-    if (fs.existsSync(path.join(cur, ".git"))) {
-      return canonicalizeDir(cur);
+    const canonicalCur = canonicalizePath(cur);
+    // Never climb into or accept filesystem root, $HOME, /tmp, or shared drop folders as a repo root
+    if (canonicalCur === fsRoot || restrictedDirs.has(canonicalCur)) {
+      break;
     }
-    const parent = path.dirname(cur);
-    if (parent === cur) break;
+    if (fs.existsSync(path.join(canonicalCur, ".git"))) {
+      return { rootDir: canonicalCur, trustTarget: canonicalCur, singleFile: null };
+    }
+    const parent = path.dirname(canonicalCur);
+    if (parent === canonicalCur) break;
     cur = parent;
   }
-  return canonicalizeDir(dir);
+
+  if (parentDir === fsRoot || restrictedDirs.has(parentDir)) {
+    // Shared/top-level directory without a dedicated repo: lock session & trust to this single file
+    return { rootDir: parentDir, trustTarget: realFile, singleFile: realFile };
+  }
+
+  return { rootDir: parentDir, trustTarget: parentDir, singleFile: null };
 }
 
 function escapeHtml(str) {
@@ -124,7 +157,7 @@ function readBodyWithLimit(req, maxBytes) {
     if (Number.isFinite(contentLength) && contentLength > maxBytes) {
       const err = new Error("Payload too large");
       err.code = "PAYLOAD_TOO_LARGE";
-      req.resume();
+      req.pause();
       reject(err);
       return;
     }
@@ -137,6 +170,7 @@ function readBodyWithLimit(req, maxBytes) {
       if (total > maxBytes) {
         exceeded = true;
         chunks.length = 0;
+        req.pause();
         const err = new Error("Payload too large");
         err.code = "PAYLOAD_TOO_LARGE";
         reject(err);
@@ -1010,14 +1044,16 @@ export function startServer({
   idleTimeoutMs = IDLE_TIMEOUT_MS,
   trustStore = createTrustStore({ persist: writeState }),
   offline = false,
+  restrictedDirs = getDefaultRestrictedDirs(),
 } = {}) {
   const token = crypto.randomBytes(24).toString("hex");
   const csrfToken = crypto.randomBytes(24).toString("hex");
   const sessionsById = new Map();
-  const sessionIdByRoot = new Map();
+  const sessionIdByKey = new Map();
   const watchers = new Map();
   const { assetMap, katexFontsDir } = resolveAssets();
   const stateFile = getStateFilePath();
+  const restrictedSet = new Set(Array.from(restrictedDirs, (d) => canonicalizePath(d)));
 
   let lastActivity = Date.now();
   let totalClients = 0;
@@ -1028,24 +1064,26 @@ export function startServer({
 
   function isSessionTrusted(session) {
     if (!session || isSessionOffline(session)) return false;
-    return trustStore.isTrusted(session.rootDir);
+    return trustStore.isTrusted(session.trustTarget);
   }
 
-  function getOrCreateSession(absFile) {
-    const realFile = fs.existsSync(absFile) ? fs.realpathSync(absFile) : path.resolve(absFile);
-    const rootDir = findSessionRoot(realFile);
-    let id = sessionIdByRoot.get(rootDir);
+  function getOrCreateSession(absFile, { offline: reqOffline = false } = {}) {
+    const realFile = canonicalizePath(absFile);
+    const { rootDir, trustTarget, singleFile } = resolveSessionScope(realFile, restrictedSet);
+    const sessionOffline = offline || Boolean(reqOffline);
+    const sessionKey = `${trustTarget}\0${singleFile ? "file" : "dir"}\0${sessionOffline ? "offline" : "normal"}`;
+    let id = sessionIdByKey.get(sessionKey);
     if (!id) {
-      id = crypto.randomBytes(8).toString("hex");
-      sessionIdByRoot.set(rootDir, id);
-      sessionsById.set(id, { rootDir, offline: false });
+      id = crypto.randomBytes(12).toString("hex");
+      sessionIdByKey.set(sessionKey, id);
+      sessionsById.set(id, { rootDir, trustTarget, singleFile, offline: sessionOffline });
     }
     const relPath = path
       .relative(rootDir, realFile)
       .split(path.sep)
       .map(encodeURIComponent)
       .join("/");
-    return { id, rootDir, relPath, session: sessionsById.get(id) };
+    return { id, rootDir, trustTarget, relPath, session: sessionsById.get(id) };
   }
 
   function resolveSessionPath(sessionId, encodedRelPath) {
@@ -1088,6 +1126,9 @@ export function startServer({
     }
     if (isSensitiveRelPath(realRel)) {
       return { blocked: true, reason: "sensitive" };
+    }
+    if (session.singleFile && realTarget !== session.singleFile) {
+      return { blocked: true, reason: "single-file" };
     }
 
     return {
@@ -1260,10 +1301,11 @@ export function startServer({
           res.end(JSON.stringify({ error: "File not found" }));
           return;
         }
-        const { id, rootDir, relPath, session } = getOrCreateSession(absFile);
-        session.offline = Boolean(reqOffline);
+        const { id, trustTarget, relPath, session } = getOrCreateSession(absFile, {
+          offline: Boolean(reqOffline),
+        });
         if (typeof trust === "boolean" && !isSessionOffline(session)) {
-          trustStore.setTrusted(rootDir, trust);
+          trustStore.setTrusted(trustTarget, trust);
         }
         const addr = server.address();
         const docPath = `/s/${id}/${relPath}`;
@@ -1279,7 +1321,9 @@ export function startServer({
           ...(statusCode === 413 ? { Connection: "close" } : {}),
         };
         res.writeHead(statusCode, headers);
-        res.end(JSON.stringify({ error: err.message }));
+        res.end(JSON.stringify({ error: err.message }), () => {
+          if (statusCode === 413) req.destroy();
+        });
       }
       return;
     }
@@ -1307,7 +1351,7 @@ export function startServer({
           res.end(JSON.stringify({ error: "Offline mode enabled" }));
           return;
         }
-        const nextTrusted = trustStore.setTrusted(session.rootDir, trusted);
+        const nextTrusted = trustStore.setTrusted(session.trustTarget, trusted);
         res.writeHead(200, { ...BASE_SECURITY_HEADERS, "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true, trusted: nextTrusted }));
       } catch (err) {
@@ -1318,7 +1362,9 @@ export function startServer({
           ...(statusCode === 413 ? { Connection: "close" } : {}),
         };
         res.writeHead(statusCode, headers);
-        res.end(JSON.stringify({ error: err.message }));
+        res.end(JSON.stringify({ error: err.message }), () => {
+          if (statusCode === 413) req.destroy();
+        });
       }
       return;
     }
@@ -1591,11 +1637,9 @@ export function startServer({
     server.listen(port, "127.0.0.1", () => {
       const addr = server.address();
       if (writeState) {
-        fs.mkdirSync(path.dirname(stateFile), { recursive: true, mode: 0o700 });
-        fs.writeFileSync(
+        writeFileAtomic0600(
           stateFile,
-          JSON.stringify({ pid: process.pid, port: addr.port, token }),
-          { mode: 0o600 }
+          JSON.stringify({ pid: process.pid, port: addr.port, token })
         );
       }
       resolve({
@@ -1605,16 +1649,16 @@ export function startServer({
         csrfToken,
         trustStore,
         trustFile(absFile, trusted = true) {
-          const { rootDir, session } = getOrCreateSession(path.resolve(absFile));
+          const { trustTarget, session } = getOrCreateSession(path.resolve(absFile));
           if (isSessionOffline(session)) return false;
-          return trustStore.setTrusted(rootDir, trusted);
+          return trustStore.setTrusted(trustTarget, trusted);
         },
-        openFile(absFile) {
-          const { id, relPath } = getOrCreateSession(path.resolve(absFile));
+        openFile(absFile, opts) {
+          const { id, relPath } = getOrCreateSession(path.resolve(absFile), opts);
           return `http://127.0.0.1:${addr.port}/s/${id}/${relPath}`;
         },
-        openAppFile(absFile) {
-          const { id, relPath } = getOrCreateSession(path.resolve(absFile));
+        openAppFile(absFile, opts) {
+          const { id, relPath } = getOrCreateSession(path.resolve(absFile), opts);
           const docPath = `/s/${id}/${relPath}`;
           return `http://127.0.0.1:${addr.port}/kate-md-preview?target=${encodeURIComponent(docPath)}`;
         },

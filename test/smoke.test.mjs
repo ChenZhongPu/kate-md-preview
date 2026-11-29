@@ -984,11 +984,11 @@ test("security: renderer strips XSS payloads, unsafe schemes, inline styles, and
     "",
     '<object data="javascript:alert(4)"></object>',
     "",
-    '<svg onload="alert(5)"><script>alert(6)</script><foreignObject><div>x</div></foreignObject></svg>',
+    '<svg onload="alert(5)"><script>alert(6)</script><foreignObject><img src="https://evil.test/in-svg.png"><div>x</div></foreignObject></svg>',
     "",
     '<style>body { background: url(https://evil.test/css.png); }</style>',
     "",
-    '<a href="javascript:alert(7)">js-link</a>',
+    '<a href="javascript:alert(7)" name="trust-btn">js-link</a>',
     "",
     '<a href="vbscript:msgbox(1)">vb</a>',
     "",
@@ -998,7 +998,9 @@ test("security: renderer strips XSS payloads, unsafe schemes, inline styles, and
     "",
     '<input type="text" value="phish">',
     "",
-    '<div data-kmp-slot="000000000000000000000000-0">forged</div>',
+    '<div id="outline-panel" data-kmp-slot="000000000000000000000000-0">forged</div>',
+    "",
+    "## Outline Nav",
     "",
     "Inline math attack: $\\href{javascript:alert(9)}{mathlink}$",
     "",
@@ -1030,9 +1032,18 @@ test("security: renderer strips XSS payloads, unsafe schemes, inline styles, and
   assert.doesNotMatch(html, /style="[^"]*background/i);
   assert.doesNotMatch(html, /<input[^>]*type="text"/i);
   assert.doesNotMatch(html, /data-kmp-slot=/i);
+  assert.doesNotMatch(html, /data-kmp-(?:rm|blk)=/i);
   assert.doesNotMatch(html, /https:\/\/evil\.test/i);
   // KaTeX trust:false refuses \href{javascript:...} (renders error color or plain text, never a link)
   assert.doesNotMatch(html, /<a[^>]*mathlink/i);
+
+  // Reserved preview shell IDs & names are prefixed to prevent DOM clobbering
+  assert.doesNotMatch(html, /\bid="outline-panel"/);
+  assert.doesNotMatch(html, /\bid="outline-nav"/);
+  assert.doesNotMatch(html, /\bname="trust-btn"/);
+  assert.match(html, /<div id="user-content-outline-panel">forged<\/div>/);
+  assert.match(html, /<h2 id="user-content-outline-nav">Outline Nav<\/h2>/);
+  assert.match(html, /<a name="user-content-trust-btn">js-link<\/a>/);
 
   // Blocked remote image alt text is safely escaped inside a span placeholder
   assert.match(html, /<span[^>]*class="kmp-blocked-img"[^>]*data-remote-blocked="true"[^>]*>Remote image blocked: &lt;script&gt;alert\(2\)&lt;\/script&gt;<\/span>/);
@@ -1070,8 +1081,14 @@ test("security: server enforces realpath symlink boundary, sensitive file denyli
   const repoDir = path.join(outerDir, "repo");
   const outsideSecret = path.join(outerDir, "secret.txt");
   fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, ".config"), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, ".vscode"), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, ".github"), { recursive: true });
   fs.writeFileSync(outsideSecret, "TOP_SECRET_OUTSIDE_REPO");
   fs.writeFileSync(path.join(repoDir, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n");
+  fs.writeFileSync(path.join(repoDir, ".config", "secret.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  fs.writeFileSync(path.join(repoDir, ".vscode", "notes.md"), "# Hidden IDE\n");
+  fs.writeFileSync(path.join(repoDir, ".github", "CONTRIBUTING.md"), "# Contributing\n");
   fs.writeFileSync(path.join(repoDir, ".env"), "API_KEY=supersecret\n");
   fs.writeFileSync(path.join(repoDir, "id_rsa"), "PRIVATE KEY");
   fs.writeFileSync(path.join(repoDir, "cert.pem"), "CERT");
@@ -1098,10 +1115,25 @@ test("security: server enforces realpath symlink boundary, sensitive file denyli
     const base = `${origin}${path.posix.dirname(parsed.pathname)}`;
     const sessionId = parsed.pathname.split("/")[2];
 
-    for (const blocked of [".env", ".git/config", "id_rsa", "cert.pem", "evil.html", "app.js", "data.json", "notes.txt"]) {
+    for (const blocked of [
+      ".env",
+      ".git/config",
+      ".config/secret.png",
+      ".vscode/notes.md",
+      "id_rsa",
+      "cert.pem",
+      "evil.html",
+      "app.js",
+      "data.json",
+      "notes.txt",
+    ]) {
       const resp = await fetch(`${base}/${blocked}`);
       assert.equal(resp.status, 403, `Expected 403 for ${blocked}, got ${resp.status}`);
     }
+
+    // .github markdown files remain accessible
+    const ghResp = await fetch(`${base}/.github/CONTRIBUTING.md`);
+    assert.equal(ghResp.status, 200);
 
     if (hasSymlinks) {
       const escPng = await fetch(`${base}/escape.png`);
@@ -1327,7 +1359,7 @@ test("security: VS Code-style workspace trust blocks remote images by default, p
     assert.doesNotMatch(html2, /http:\/\/insecure\.example/);
     assert.doesNotMatch(html2, /__pwned/);
 
-    // 3. Offline mode via /api/open overrides trust for that session without deleting persisted trust
+    // 3. Offline mode via /api/open allocates an isolated offline session without clobbering the normal session
     const offlineOpen = await fetch(`${origin}/api/open`, {
       method: "POST",
       headers: {
@@ -1337,21 +1369,12 @@ test("security: VS Code-style workspace trust blocks remote images by default, p
       body: JSON.stringify({ file: mdFile, offline: true }),
     });
     assert.equal(offlineOpen.status, 200);
-    assert.equal((await offlineOpen.json()).trusted, false);
+    const offlineJson = await offlineOpen.json();
+    assert.equal(offlineJson.trusted, false);
+    assert.notEqual(offlineJson.url, url, "offline session must be isolated from normal session");
+    const offlineSessionId = new URL(offlineJson.url).pathname.split("/")[2];
 
-    const offlinePage = await fetch(url);
-    assert.match(offlinePage.headers.get("content-security-policy") || "", /img-src 'self' data:/);
-    const offlineTrustTry = await fetch(`${origin}/api/trust`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Preview-Csrf": instance.csrfToken,
-      },
-      body: JSON.stringify({ session: sessionId, trusted: true }),
-    });
-    assert.equal(offlineTrustTry.status, 409);
-
-    // Clear session offline flag and revoke trust cleanly
+    // Reopening normally does NOT mutate the isolated offline session
     await fetch(`${origin}/api/open`, {
       method: "POST",
       headers: {
@@ -1360,6 +1383,23 @@ test("security: VS Code-style workspace trust blocks remote images by default, p
       },
       body: JSON.stringify({ file: mdFile }),
     });
+
+    const offlinePage = await fetch(offlineJson.url);
+    assert.match(offlinePage.headers.get("content-security-policy") || "", /img-src 'self' data:/);
+    const offlineTrustTry = await fetch(`${origin}/api/trust`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Preview-Csrf": instance.csrfToken,
+      },
+      body: JSON.stringify({ session: offlineSessionId, trusted: true }),
+    });
+    assert.equal(offlineTrustTry.status, 409);
+
+    // Meanwhile the normal session stays trusted until explicitly revoked
+    const stillTrustedPage = await fetch(url);
+    assert.match(stillTrustedPage.headers.get("content-security-policy") || "", /img-src 'self' https: data:/);
+
     const revokeResp = await fetch(`${origin}/api/trust`, {
       method: "POST",
       headers: {
@@ -1375,11 +1415,203 @@ test("security: VS Code-style workspace trust blocks remote images by default, p
     assert.match(resp3.headers.get("content-security-policy") || "", /img-src 'self' data:/);
     assert.doesNotMatch(await resp3.text(), /https:\/\/img\.shields\.io/);
 
-    // 4. instance.trustFile() on a nested file trusts the enclosing Git repo root
+    // 4. instance.trustFile() on a nested file trusts the enclosing Git repo root and tightens existing permissions atomically
+    if (process.platform !== "win32") {
+      fs.chmodSync(trustFile, 0o644);
+    }
     assert.equal(instance.trustFile(mdFile, true), true);
     assert.equal(trustStore.isTrusted(repoDir), true);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(trustFile).mode & 0o777, 0o600);
+    }
+    assert.deepEqual(
+      fs.readdirSync(path.dirname(trustFile)).filter((name) => name.endsWith(".tmp")),
+      []
+    );
   } finally {
     await new Promise((resolve) => instance.server.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("security: shared drop folders lock to single-file scope/trust and rogue ~/.git is never climbed", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "kate-md-sec-scope-"));
+  const fakeHome = path.join(tmpRoot, "home");
+  const fakeDownloads = path.join(fakeHome, "Downloads");
+  const projectDir = path.join(fakeHome, "project");
+  fs.mkdirSync(path.join(fakeHome, ".git"), { recursive: true });
+  fs.mkdirSync(fakeDownloads, { recursive: true });
+  fs.mkdirSync(projectDir, { recursive: true });
+
+  const homeSecret = path.join(fakeHome, "home-secret.md");
+  const projectNote = path.join(projectDir, "note.md");
+  const dlUntrusted = path.join(fakeDownloads, "untrusted.md");
+  const dlOther = path.join(fakeDownloads, "other.md");
+  const dlBankPdf = path.join(fakeDownloads, "bank.pdf");
+
+  fs.writeFileSync(homeSecret, "# Home Secret\n");
+  fs.writeFileSync(projectNote, "# Project Note\n\n![badge](https://img.shields.io/badge/a-b-green)\n");
+  fs.writeFileSync(dlUntrusted, "# Downloaded A\n\n![badge](https://img.shields.io/badge/a-b-green)\n");
+  fs.writeFileSync(dlOther, "# Downloaded B\n\n![badge](https://img.shields.io/badge/c-d-blue)\n");
+  fs.writeFileSync(dlBankPdf, "%PDF-1.4\n");
+
+  const trustStore = createTrustStore({ persist: false });
+  const instance = await startServer({
+    port: 0,
+    writeState: false,
+    idleTimeoutMs: 0,
+    trustStore,
+    restrictedDirs: [fakeHome, fakeDownloads],
+  });
+
+  try {
+    // 1. Rogue ~/.git must NOT make fakeHome the session root
+    const projUrl = instance.openFile(projectNote);
+    const projParsed = new URL(projUrl);
+    const projBase = `${projParsed.origin}${path.posix.dirname(projParsed.pathname)}`;
+    const escapeHome = await fetch(`${projBase}/..%2Fhome-secret.md`);
+    assert.equal(escapeHome.status, 403);
+    assert.equal(instance.trustFile(projectNote, true), true);
+    assert.equal(trustStore.isTrusted(projectDir), true);
+    assert.equal(trustStore.isTrusted(fakeHome), false);
+
+    // 2. Loose file in ~/Downloads is locked to single-file session & per-file trust
+    const dlUrl = instance.openFile(dlUntrusted);
+    const dlParsed = new URL(dlUrl);
+    const dlOrigin = dlParsed.origin;
+    const dlBase = `${dlOrigin}${path.posix.dirname(dlParsed.pathname)}`;
+    const dlSessionId = dlParsed.pathname.split("/")[2];
+
+    assert.equal((await fetch(dlUrl)).status, 200);
+    assert.equal((await fetch(`${dlBase}/bank.pdf`)).status, 403);
+    assert.equal((await fetch(`${dlBase}/other.md`)).status, 403);
+
+    // Trusting untrusted.md must NOT trust Downloads/ or other.md
+    const trustOne = await fetch(`${dlOrigin}/api/trust`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Preview-Csrf": instance.csrfToken,
+      },
+      body: JSON.stringify({ session: dlSessionId, trusted: true }),
+    });
+    assert.equal(trustOne.status, 200);
+    assert.equal(trustStore.isTrusted(dlUntrusted), true);
+    assert.equal(trustStore.isTrusted(fakeDownloads), false);
+    assert.equal(trustStore.isTrusted(dlOther), false);
+
+    const otherUrl = instance.openFile(dlOther);
+    const otherResp = await fetch(otherUrl);
+    assert.match(otherResp.headers.get("content-security-policy") || "", /img-src 'self' data:/);
+    assert.match(await otherResp.text(), /data-trusted="false"/);
+  } finally {
+    await new Promise((resolve) => instance.server.close(resolve));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("security: preview.js hides Trust button on normal documents even when workspace is trusted", () => {
+  const previewSrc = fs.readFileSync(path.resolve(__dirname, "../src/assets/preview.js"), "utf8");
+
+  function runPreview({ trusted, remoteImages, offlineForced = false }) {
+    function makeEl() {
+      const attrs = new Map();
+      return {
+        hidden: true,
+        disabled: false,
+        dataset: {},
+        textContent: "",
+        title: "",
+        style: { setProperty() {} },
+        classList: { toggle() {}, add() {}, remove() {} },
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        removeAttribute(k) { attrs.delete(k); },
+        getAttribute(k) { return attrs.get(k) ?? null; },
+        addEventListener() {},
+        querySelector() { return null; },
+        querySelectorAll() { return []; },
+        contains() { return false; },
+      };
+    }
+
+    const trustLabel = makeEl();
+    const trustBtn = makeEl();
+    trustBtn.querySelector = (sel) => (sel === "#trust-label" ? trustLabel : null);
+
+    const topbar = makeEl();
+    topbar.querySelector = (sel) => (sel === "#trust-btn" ? trustBtn : null);
+
+    const article = makeEl();
+    const pageLayout = makeEl();
+    pageLayout.querySelector = (sel) => (sel === "main.container > #markdown-body" ? article : null);
+
+    const cssEl = { media: "" };
+    const docEl = makeEl();
+    const body = {
+      dataset: {
+        fragmentUrl: "",
+        eventsUrl: "",
+        sessionId: "abc123",
+        trusted: trusted ? "true" : "false",
+        remoteImages: String(remoteImages),
+        offlineForced: offlineForced ? "true" : "false",
+      },
+    };
+
+    const document = {
+      documentElement: docEl,
+      body,
+      querySelector(sel) {
+        if (sel === "header.topbar") return topbar;
+        if (sel === 'meta[name="kmp-csrf"]') return { getAttribute: () => "csrf" };
+        return null;
+      },
+      getElementById(id) {
+        if (id === "page-layout") return pageLayout;
+        if (id.startsWith("gh-css") || id.startsWith("hljs-css")) return cssEl;
+        return null;
+      },
+      addEventListener() {},
+    };
+
+    const window = {
+      innerWidth: 1400,
+      innerHeight: 900,
+      scrollY: 0,
+      addEventListener() {},
+      scrollTo() {},
+      location: { reload() {} },
+    };
+
+    runInNewContext(previewSrc, {
+      document,
+      window,
+      localStorage: { getItem: () => null, setItem() {} },
+      requestAnimationFrame: (fn) => fn(),
+      history: { replaceState() {} },
+    });
+
+    return { trustBtn, trustLabel };
+  }
+
+  // Normal local docs (0 remote images): Trust button MUST stay hidden regardless of trust/offline state
+  assert.equal(runPreview({ trusted: false, remoteImages: 0 }).trustBtn.hidden, true);
+  assert.equal(runPreview({ trusted: true, remoteImages: 0 }).trustBtn.hidden, true);
+  assert.equal(runPreview({ trusted: false, remoteImages: 0, offlineForced: true }).trustBtn.hidden, true);
+
+  // Docs with remote HTTPS images: show restrained button according to state
+  const blocked = runPreview({ trusted: false, remoteImages: 2 });
+  assert.equal(blocked.trustBtn.hidden, false);
+  assert.equal(blocked.trustBtn.dataset.state, "blocked");
+  assert.equal(blocked.trustLabel.textContent, "2 remote images · Trust");
+
+  const trusted = runPreview({ trusted: true, remoteImages: 2 });
+  assert.equal(trusted.trustBtn.hidden, false);
+  assert.equal(trusted.trustBtn.dataset.state, "trusted");
+  assert.equal(trusted.trustLabel.textContent, "Trusted");
+
+  const offline = runPreview({ trusted: false, remoteImages: 1, offlineForced: true });
+  assert.equal(offline.trustBtn.hidden, false);
+  assert.equal(offline.trustBtn.disabled, true);
+  assert.equal(offline.trustBtn.dataset.state, "offline");
 });

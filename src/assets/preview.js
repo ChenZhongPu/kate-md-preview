@@ -11,8 +11,10 @@
   let remoteImages = Number(body.dataset.remoteImages || "0") || 0;
   const offlineForced = body.dataset.offlineForced === "true";
 
-  // --- Theme switcher ---
-  const themeOpts = Array.from(document.querySelectorAll(".theme-opt"));
+  // --- Theme switcher (scoped to topbar shell) ---
+  const topbar = document.querySelector("header.topbar");
+  const themeSwitch = topbar ? topbar.querySelector("#theme-switch") : null;
+  const themeOpts = themeSwitch ? Array.from(themeSwitch.querySelectorAll(".theme-opt")) : [];
   const ghLight = document.getElementById("gh-css-light");
   const ghDark = document.getElementById("gh-css-dark");
   const hljsLight = document.getElementById("hljs-css-light");
@@ -60,8 +62,8 @@
   }
 
   // --- Server port / PID toggle ---
-  const metaToggle = document.getElementById("meta-toggle");
-  const metaPill = document.getElementById("server-meta-pill");
+  const metaToggle = topbar ? topbar.querySelector("#meta-toggle") : null;
+  const metaPill = topbar ? topbar.querySelector("#server-meta-pill") : null;
   if (metaToggle && metaPill) {
     metaToggle.addEventListener("click", () => {
       const expanded = metaToggle.getAttribute("aria-expanded") === "true";
@@ -72,14 +74,19 @@
     });
   }
 
-  // --- Workspace trust control ---
-  const trustBtn = document.getElementById("trust-btn");
-  const trustLabel = document.getElementById("trust-label");
+  // --- Workspace trust control (hidden on normal docs with no remote images) ---
+  const trustBtn = topbar ? topbar.querySelector("#trust-btn") : null;
+  const trustLabel = trustBtn ? trustBtn.querySelector("#trust-label") : null;
 
   function syncTrustButton() {
     if (!trustBtn || !trustLabel) return;
+    if (remoteImages <= 0) {
+      trustBtn.hidden = true;
+      return;
+    }
+
     if (offlineForced) {
-      trustBtn.hidden = remoteImages <= 0;
+      trustBtn.hidden = false;
       trustBtn.disabled = true;
       trustBtn.dataset.state = "offline";
       trustLabel.textContent = `${remoteImages} remote blocked (offline)`;
@@ -93,19 +100,17 @@
       trustBtn.dataset.state = "trusted";
       trustLabel.textContent = "Trusted";
       trustBtn.title =
-        "Trusted folder: HTTPS remote images are allowed (scripts stay blocked). Click to revoke trust.";
+        "Trusted: HTTPS remote images are allowed (scripts stay blocked). Click to revoke trust.";
       trustBtn.setAttribute("aria-pressed", "true");
-    } else if (remoteImages > 0) {
+    } else {
       trustBtn.hidden = false;
       trustBtn.disabled = false;
       trustBtn.dataset.state = "blocked";
       trustLabel.textContent =
         remoteImages === 1 ? "1 remote image · Trust" : `${remoteImages} remote images · Trust`;
       trustBtn.title =
-        "Remote images are blocked by default for privacy. Click to trust this folder and allow HTTPS images.";
+        "Remote images are blocked by default for privacy. Click to trust and allow HTTPS images.";
       trustBtn.setAttribute("aria-pressed", "false");
-    } else {
-      trustBtn.hidden = true;
     }
   }
 
@@ -134,13 +139,14 @@
   }
   syncTrustButton();
 
-  // --- Width & Zoom controls ---
-  const dot = document.getElementById("status-dot");
-  const article = document.getElementById("markdown-body");
-  const zoomOutBtn = document.getElementById("zoom-out");
-  const zoomInBtn = document.getElementById("zoom-in");
-  const zoomResetBtn = document.getElementById("zoom-reset");
-  const widthToggle = document.getElementById("width-toggle");
+  // --- Width & Zoom controls (scoped to topbar shell) ---
+  const dot = topbar ? topbar.querySelector("#status-dot") : null;
+  const pageLayout = document.getElementById("page-layout");
+  const article = pageLayout ? pageLayout.querySelector("main.container > #markdown-body") : null;
+  const zoomOutBtn = topbar ? topbar.querySelector("#zoom-out") : null;
+  const zoomInBtn = topbar ? topbar.querySelector("#zoom-in") : null;
+  const zoomResetBtn = topbar ? topbar.querySelector("#zoom-reset") : null;
+  const widthToggle = topbar ? topbar.querySelector("#width-toggle") : null;
 
   function applyWidth(mode) {
     const isWide = mode === "wide";
@@ -229,13 +235,12 @@
     { passive: false }
   );
 
-  // --- Notion-style document outline ---
-  const pageLayout = document.getElementById("page-layout");
-  const outlineToggle = document.getElementById("outline-toggle");
-  const outlineClose = document.getElementById("outline-close");
-  const outlinePanel = document.getElementById("outline-panel");
-  const outlineNav = document.getElementById("outline-nav");
-  const outlineCount = document.getElementById("outline-count");
+  // --- Notion-style document outline (scoped to page-layout shell, immune to Markdown DOM IDs) ---
+  const outlineToggle = pageLayout ? pageLayout.querySelector(":scope > #outline-toggle") : null;
+  const outlinePanel = pageLayout ? pageLayout.querySelector(":scope > #outline-panel") : null;
+  const outlineClose = outlinePanel ? outlinePanel.querySelector("#outline-close") : null;
+  const outlineNav = outlinePanel ? outlinePanel.querySelector("#outline-nav") : null;
+  const outlineCount = outlinePanel ? outlinePanel.querySelector("#outline-count") : null;
 
   const MAX_RAIL_BARS = 22;
   let headingEntries = [];
