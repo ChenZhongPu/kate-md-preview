@@ -4,13 +4,16 @@
 
 A lightweight, **editor-agnostic** local GitHub-style Markdown live previewer (`md-preview` / `kate-md-preview`)—works as a **standalone CLI / app window**, integrates directly into your **OS right-click ("Open With") menu**, and includes optional **KDE Kate** bindings.
 
+**Secure by default.** Preview untrusted Markdown without executing embedded scripts or exposing unauthorized local files.
+
 Originally built as a non-invasive upgrade for KDE Kate's Markdown preview, the core server and CLI are completely independent of any editor.
 
 ![Side-by-side Markdown editing with kate-md-preview](example.png)
 
 ## Features
 
-- **GitHub-accurate rendering**: Uses `markdown-it` + `github-markdown-css` + `highlight.js` with support for raw HTML layouts (`<div align="center">`, `<details>/<summary>`), remote SVG badges, task lists, tables, and GitHub-compatible heading anchors.
+- **Secure by default (VS Code–style Workspace Trust)**: Sanitizes raw HTML with a strict GitHub-compatible allowlist, enforces a zero-inline-script Content-Security-Policy, and blocks remote images by default to prevent tracking pixels or IP leaks. A subtle shield button in the topbar lets you trust a folder/repository with one click (persisted locally) to load `https:` images while scripts and insecure `http:` images stay permanently blocked.
+- **GitHub-accurate rendering**: Uses `markdown-it` + `github-markdown-css` + `highlight.js` with sanitized support for common HTML layouts (`<div align="center">`, `<details>/<summary>`), remote HTTPS badges (in trusted folders), task lists, tables, and GitHub-compatible heading anchors.
 - **GitHub Alerts**: Supports `> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, and `> [!CAUTION]`.
 - **Mermaid diagrams via [`pele`](https://github.com/obsidianmd/pele)**: Renders ` ```mermaid ` blocks server-side to crisp, themeable SVG with graceful error fallback while editing.
 - **Math formulas via KaTeX**: Supports inline `$...$`, display `$$...$$`, and ` ```math ` fenced blocks, with KaTeX stylesheets and fonts served locally (no CDN required).
@@ -103,6 +106,12 @@ md-preview --app=safari README.md
 # Run in the foreground (stops on Ctrl+C)
 md-preview --foreground README.md
 
+# Trust this file's repository/folder to allow HTTPS remote images (badges, etc.)
+md-preview --trust README.md
+
+# Force offline mode (block all remote images for this session, even in trusted folders)
+md-preview --offline README.md
+
 # Print the preview URL without opening a browser
 md-preview --no-open README.md
 
@@ -164,11 +173,14 @@ Both `install-kate` and `uninstall-kate` support `--dry-run` and are idempotent 
 
 ## Security & runtime design
 
-- The local HTTP server binds strictly to `127.0.0.1` on an ephemeral port.
-- Registering files via `POST /api/open` requires a per-process random token stored in `$XDG_RUNTIME_DIR/kate-md-preview.json` (`0600`).
-- Static file serving blocks directory traversal outside the registered repository/folder root.
-- The background daemon exits automatically after 30 minutes of inactivity with zero connected preview tabs.
-- All stylesheets, highlight themes, and KaTeX fonts are served locally from `node_modules`; only external image URLs explicitly referenced inside your Markdown (such as badges) are fetched by your browser.
+**Secure by default.** Preview untrusted Markdown without executing embedded scripts or exposing unauthorized local files:
+
+- **XSS & HTML sanitization + strict CSP**: Rendered Markdown passes through a strict GitHub-compatible `sanitize-html` allowlist (stripping `<script>`, `<iframe>`, `<object>`, `<style>`, event handlers, arbitrary inline `style`, and unsafe URL schemes like `javascript:`, `vbscript:`, `data:text/html`, and `file:`). Preview pages contain zero inline `<script>` tags and ship with a strict `Content-Security-Policy` (`script-src 'self'`, `object-src 'none'`, `frame-src 'none'`, `frame-ancestors 'none'`, `base-uri 'none'`, `form-action 'none'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Cross-Origin-Resource-Policy: same-origin`.
+- **Safe Mermaid & KaTeX rendering**: Server-side `pele` Mermaid diagrams run with `links: false` and `images: false` plus SVG defense-in-depth stripping; KaTeX runs with `trust: false` and expansion/size limits; internal renderer slots use per-render random nonces to prevent slot forgery.
+- **Remote resource privacy & Workspace Trust**: Remote images are blocked by default (`img-src 'self' data:` and remote `src` replaced with placeholders). Clicking the topbar **Trust** button (or passing `--trust`) persistently records the enclosing repository/folder in a user-private `trusted.json` (`0600`) and relaxes `img-src` to `'self' https: data:` with `Referrer-Policy: no-referrer`—while embedded scripts and plain `http:` images remain permanently blocked. Revoke trust anytime from the topbar, or force offline mode with `--offline`.
+- **Local file access boundary**: Session file resolution verifies canonical paths via `fs.realpathSync` (blocking symlink escapes and path traversal), always denies sensitive paths (`.git`, `.ssh`, `.env*`, private keys/certificates, etc.), restricts non-Markdown static serving to a safe media allowlist (blocking `.html`, `.js`, `.json`, and source files), sandboxes static `.svg` files with `Content-Security-Policy: default-src 'none'; sandbox`, and limits `/api/fragment` and `/api/events` to Markdown files.
+- **Localhost & cross-origin isolation**: Binds strictly to `127.0.0.1` on an ephemeral port, validates the `Host` header against the bound loopback address (DNS Rebinding protection), enforces same-origin (`Sec-Fetch-Site` / `Origin`) checks on internal endpoints, protects `POST /api/open` with a per-process random token stored in a user-private state file (`$XDG_RUNTIME_DIR/kate-md-preview.json` on Linux or the user cache directory with `0600` permissions), protects `POST /api/trust` with a per-process CSRF token, enforces request body limits, and exits automatically after 30 minutes of inactivity with zero connected preview tabs.
+- **Local-only runtime assets**: All stylesheets, highlight themes, scripts, and KaTeX fonts are served locally from `node_modules`—no external CDN requests are ever made.
 
 ## Development & testing
 

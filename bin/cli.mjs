@@ -41,6 +41,8 @@ function printHelp() {
     opt("--app[=TARGET]", `Open in an app window (Chromium ${arrow} Firefox ${arrow} Safari)`),
     `  ${"".padEnd(18)}${out.dim("Targets: auto, chrome, chromium, edge, brave, firefox, safari")}`,
     opt("--browser", "Open in the system default browser (default)"),
+    opt("--trust", "Trust this file's folder to allow HTTPS remote images"),
+    opt("--offline", "Force block all remote images for this session"),
     opt("--no-open", "Start server and print raw preview URL without opening"),
     opt("-f, --foreground", "Run server in the foreground (Ctrl+C to stop)"),
     opt("--status", "Show background preview daemon status"),
@@ -254,12 +256,16 @@ async function main() {
   let foreground = false;
   let stopDaemon = false;
   let showStatus = false;
+  let trustFolder = false;
+  let offlineMode = false;
   let fileArg = null;
 
   for (const arg of args) {
     if (arg === "--app") appMode = "auto";
     else if (arg.startsWith("--app=")) appMode = normalizeAppMode(arg.slice("--app=".length));
     else if (arg === "--browser") appMode = null;
+    else if (arg === "--trust") trustFolder = true;
+    else if (arg === "--offline") offlineMode = true;
     else if (arg === "--no-open") noOpen = true;
     else if (arg === "-f" || arg === "--foreground") foreground = true;
     else if (arg === "--stop") stopDaemon = true;
@@ -338,7 +344,14 @@ async function main() {
   };
 
   if (foreground) {
-    const instance = await startServer({ writeState: false, idleTimeoutMs: 0 });
+    const instance = await startServer({
+      writeState: false,
+      idleTimeoutMs: 0,
+      offline: offlineMode,
+    });
+    if (trustFolder && !offlineMode) {
+      instance.trustFile(absFile, true);
+    }
     const url = instance.openFile(absFile);
     const appUrl = instance.openAppFile(absFile);
     printPreviewUrl(url, { isForeground: true });
@@ -355,7 +368,11 @@ async function main() {
       "Content-Type": "application/json",
       "X-Preview-Token": state.token,
     },
-    body: JSON.stringify({ file: absFile }),
+    body: JSON.stringify({
+      file: absFile,
+      ...(trustFolder && !offlineMode ? { trust: true } : {}),
+      ...(offlineMode ? { offline: true } : {}),
+    }),
   });
 
   if (!resp.ok) {

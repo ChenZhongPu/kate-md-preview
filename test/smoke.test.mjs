@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -8,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { renderMarkdown } from "../src/renderer.mjs";
 import { startServer } from "../src/server.mjs";
+import { createTrustStore } from "../src/trust.mjs";
 import { installKateTools, uninstallKateTools } from "../src/kate.mjs";
 import {
   buildWindowsLauncherCSharp,
@@ -239,17 +241,26 @@ test("HTTP server serves rendered markdown, assets, fragments, and blocks path t
     const manifest = await manifestResp.json();
     assert.equal(manifest.icons[0].sizes, "256x256");
 
+    const previewJsResp = await fetch(`${origin}/assets/preview.js`);
+    assert.equal(previewJsResp.status, 200);
+
+    const redirectJsResp = await fetch(`${origin}/assets/redirect.js`);
+    assert.equal(redirectJsResp.status, 200);
+
     const appUrl = instance.openAppFile(mdFile);
     assert.match(appUrl, /\/kate-md-preview\?target=%2Fs%2F/);
     const appResp = await fetch(appUrl);
     assert.equal(appResp.status, 200);
-    assert.match(await appResp.text(), /window\.location\.replace\("\/s\//);
+    const appHtml = await appResp.text();
+    assert.match(appHtml, /<meta name="kmp-target" content="\/s\//);
+    assert.match(appHtml, /<script src="\/assets\/redirect\.js" defer><\/script>/);
+    assert.doesNotMatch(appHtml, /<script(?![^>]*\bsrc=)/i);
 
     const badAppResp = await fetch(`${origin}/kate-md-preview?target=https://evil.example`);
     assert.equal(badAppResp.status, 400);
 
     const escapeResp = await fetch(`${origin}${path.posix.dirname(parsed.pathname)}/..%2F..%2Fetc%2Fpasswd`);
-    assert.equal(escapeResp.status, 404);
+    assert.equal(escapeResp.status, 403);
 
     const unauthOpen = await fetch(`${origin}/api/open`, {
       method: "POST",
@@ -959,4 +970,416 @@ test("terminal formatter applies ANSI colors and cross-platform Unicode/ASCII gl
   assert.equal(asciiIdle.split("\n").length, 3);
   assert.doesNotMatch(asciiIdle, /[^\x00-\x7f]/);
   assert.match(asciiIdle, /<  ---  >/);
+});
+
+test("security: renderer strips XSS payloads, unsafe schemes, inline styles, and forged slots while preserving safe GitHub HTML", () => {
+  const malicious = [
+    '<script>alert("xss")</script>',
+    "",
+    '<img src="x" onerror="alert(1)">',
+    "",
+    '<img src="https://evil.test/track.png" alt="<script>alert(2)</script>">',
+    "",
+    '<iframe srcdoc="<script>alert(3)</script>"></iframe>',
+    "",
+    '<object data="javascript:alert(4)"></object>',
+    "",
+    '<svg onload="alert(5)"><script>alert(6)</script><foreignObject><div>x</div></foreignObject></svg>',
+    "",
+    '<style>body { background: url(https://evil.test/css.png); }</style>',
+    "",
+    '<a href="javascript:alert(7)">js-link</a>',
+    "",
+    '<a href="vbscript:msgbox(1)">vb</a>',
+    "",
+    '<a href="data:text/html,<script>alert(8)</script>">data-link</a>',
+    "",
+    '<div style="background:url(https://evil.test/leak.png)">styled</div>',
+    "",
+    '<input type="text" value="phish">',
+    "",
+    '<div data-kmp-slot="000000000000000000000000-0">forged</div>',
+    "",
+    "Inline math attack: $\\href{javascript:alert(9)}{mathlink}$",
+    "",
+    '<div align="center">Centered</div>',
+    "",
+    "- [x] Done task",
+    "- [ ] Pending task",
+    "",
+    "![local diagram](diagram.png)",
+    "![inline pixel](data:image/png;base64,iVBORw0KGgo=)",
+    "[docs](https://example.com/docs)",
+  ].join("\n");
+
+  const { html, remoteImages, blockedRemoteImages } = renderMarkdown(malicious);
+  assert.equal(remoteImages, 1);
+  assert.equal(blockedRemoteImages, 1);
+
+  assert.doesNotMatch(html, /<script/i);
+  assert.doesNotMatch(html, /onerror\s*=/i);
+  assert.doesNotMatch(html, /onload\s*=/i);
+  assert.doesNotMatch(html, /<iframe/i);
+  assert.doesNotMatch(html, /<object/i);
+  assert.doesNotMatch(html, /<svg/i);
+  assert.doesNotMatch(html, /<foreignObject/i);
+  assert.doesNotMatch(html, /<style/i);
+  assert.doesNotMatch(html, /href="javascript:/i);
+  assert.doesNotMatch(html, /href="vbscript:/i);
+  assert.doesNotMatch(html, /href="data:text\/html/i);
+  assert.doesNotMatch(html, /style="[^"]*background/i);
+  assert.doesNotMatch(html, /<input[^>]*type="text"/i);
+  assert.doesNotMatch(html, /data-kmp-slot=/i);
+  assert.doesNotMatch(html, /https:\/\/evil\.test/i);
+  // KaTeX trust:false refuses \href{javascript:...} (renders error color or plain text, never a link)
+  assert.doesNotMatch(html, /<a[^>]*mathlink/i);
+
+  // Blocked remote image alt text is safely escaped inside a span placeholder
+  assert.match(html, /<span[^>]*class="kmp-blocked-img"[^>]*data-remote-blocked="true"[^>]*>Remote image blocked: &lt;script&gt;alert\(2\)&lt;\/script&gt;<\/span>/);
+
+  // Safe GitHub HTML & local/data images remain intact
+  assert.match(html, /<div align="center">Centered<\/div>/);
+  assert.match(html, /<input[^>]*type="checkbox"[^>]*disabled/);
+  assert.match(html, /<img src="diagram\.png" alt="local diagram"/);
+  assert.match(html, /<img src="data:image\/png;base64,iVBORw0KGgo=" alt="inline pixel"/);
+  assert.match(html, /<a href="https:\/\/example\.com\/docs"[^>]*rel="noopener noreferrer"[^>]*target="_blank"/);
+});
+
+test("security: pele Mermaid SVG disables clickable links, external images, and active script content", () => {
+  const md = [
+    "```mermaid",
+    "graph LR",
+    '  A["<script>alert(1)</script>Start"] --> B[End]',
+    '  click A "javascript:alert(1)" "Exploit"',
+    '  click B "https://evil.test/steal" "Track"',
+    "```",
+  ].join("\n");
+
+  const { html } = renderMarkdown(md);
+  assert.match(html, /class="pele-mermaid-diagram"[\s\S]*<svg/);
+  assert.doesNotMatch(html, /<script/i);
+  assert.doesNotMatch(html, /<foreignObject/i);
+  assert.doesNotMatch(html, /\son[a-z]+\s*=/i);
+  assert.doesNotMatch(html, /javascript:/i);
+  assert.doesNotMatch(html, /https:\/\/evil\.test/i);
+  assert.doesNotMatch(html, /<a\b[^>]*href=/i);
+});
+
+test("security: server enforces realpath symlink boundary, sensitive file denylist, static allowlist, SVG sandbox, and Markdown-only APIs", async () => {
+  const outerDir = fs.mkdtempSync(path.join(os.tmpdir(), "kate-md-sec-outer-"));
+  const repoDir = path.join(outerDir, "repo");
+  const outsideSecret = path.join(outerDir, "secret.txt");
+  fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+  fs.writeFileSync(outsideSecret, "TOP_SECRET_OUTSIDE_REPO");
+  fs.writeFileSync(path.join(repoDir, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n");
+  fs.writeFileSync(path.join(repoDir, ".env"), "API_KEY=supersecret\n");
+  fs.writeFileSync(path.join(repoDir, "id_rsa"), "PRIVATE KEY");
+  fs.writeFileSync(path.join(repoDir, "cert.pem"), "CERT");
+  fs.writeFileSync(path.join(repoDir, "evil.html"), "<script>alert(1)</script>");
+  fs.writeFileSync(path.join(repoDir, "app.js"), "console.log(1);");
+  fs.writeFileSync(path.join(repoDir, "data.json"), '{"secret":true}');
+  fs.writeFileSync(path.join(repoDir, "notes.txt"), "plain text");
+  fs.writeFileSync(path.join(repoDir, "photo.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  fs.writeFileSync(path.join(repoDir, "diagram.svg"), '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+  fs.writeFileSync(path.join(repoDir, "README.md"), "# Safe Repo\n");
+
+  let hasSymlinks = false;
+  if (process.platform !== "win32") {
+    fs.symlinkSync(outsideSecret, path.join(repoDir, "escape.png"));
+    fs.symlinkSync(outsideSecret, path.join(repoDir, "escape.md"));
+    hasSymlinks = true;
+  }
+
+  const instance = await startServer({ port: 0, writeState: false, idleTimeoutMs: 0 });
+  try {
+    const url = instance.openFile(path.join(repoDir, "README.md"));
+    const parsed = new URL(url);
+    const origin = parsed.origin;
+    const base = `${origin}${path.posix.dirname(parsed.pathname)}`;
+    const sessionId = parsed.pathname.split("/")[2];
+
+    for (const blocked of [".env", ".git/config", "id_rsa", "cert.pem", "evil.html", "app.js", "data.json", "notes.txt"]) {
+      const resp = await fetch(`${base}/${blocked}`);
+      assert.equal(resp.status, 403, `Expected 403 for ${blocked}, got ${resp.status}`);
+    }
+
+    if (hasSymlinks) {
+      const escPng = await fetch(`${base}/escape.png`);
+      assert.equal(escPng.status, 403, "symlink pointing outside root (.png) must be blocked");
+      const escMd = await fetch(`${base}/escape.md`);
+      assert.equal(escMd.status, 403, "symlink pointing outside root (.md) must be blocked");
+      const escFrag = await fetch(`${origin}/api/fragment?session=${sessionId}&file=escape.md`);
+      assert.equal(escFrag.status, 403, "symlink escape via /api/fragment must be blocked");
+    }
+
+    // Safe image asset allowed
+    const pngResp = await fetch(`${base}/photo.png`);
+    assert.equal(pngResp.status, 200);
+    assert.equal(pngResp.headers.get("content-type"), "image/png");
+    assert.equal(pngResp.headers.get("x-content-type-options"), "nosniff");
+
+    // Static SVG served with strict sandbox CSP
+    const svgResp = await fetch(`${base}/diagram.svg`);
+    assert.equal(svgResp.status, 200);
+    assert.equal(svgResp.headers.get("content-type"), "image/svg+xml");
+    assert.equal(svgResp.headers.get("content-security-policy"), "default-src 'none'; sandbox");
+
+    // /api/fragment rejects non-Markdown files and accepts Markdown
+    const nonMdFrag = await fetch(`${origin}/api/fragment?session=${sessionId}&file=notes.txt`);
+    assert.equal(nonMdFrag.status, 403);
+    const envFrag = await fetch(`${origin}/api/fragment?session=${sessionId}&file=.env`);
+    assert.equal(envFrag.status, 403);
+    const mdFrag = await fetch(`${origin}/api/fragment?session=${sessionId}&file=README.md`);
+    assert.equal(mdFrag.status, 200);
+  } finally {
+    await new Promise((resolve) => instance.server.close(resolve));
+    fs.rmSync(outerDir, { recursive: true, force: true });
+  }
+});
+
+test("security: server blocks DNS rebinding Host, cross-origin requests, missing CSRF, oversized bodies, and redirect injection", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kate-md-sec-http-"));
+  const mdFile = path.join(tmpDir, "README.md");
+  fs.writeFileSync(mdFile, "# HTTP Security\n");
+
+  const instance = await startServer({ port: 0, writeState: false, idleTimeoutMs: 0 });
+  try {
+    const url = instance.openFile(mdFile);
+    const parsed = new URL(url);
+    const origin = parsed.origin;
+    const sessionId = parsed.pathname.split("/")[2];
+
+    // DNS Rebinding: arbitrary Host header must be rejected with 403
+    const rebindStatus = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port: instance.port,
+          path: "/health",
+          method: "GET",
+          headers: { Host: `evil.example:${instance.port}` },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        }
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(rebindStatus, 403);
+
+    // Cross-site / bad-origin requests to /api/fragment and /api/events must be rejected
+    const crossFrag = await fetch(`${origin}/api/fragment?session=${sessionId}&file=README.md`, {
+      headers: { "Sec-Fetch-Site": "cross-site" },
+    });
+    assert.equal(crossFrag.status, 403);
+
+    const badOriginEvents = await fetch(`${origin}/api/events?session=${sessionId}&file=README.md`, {
+      headers: { Origin: "https://evil.example" },
+    });
+    assert.equal(badOriginEvents.status, 403);
+
+    // POST /api/trust requires valid CSRF token and same-origin headers
+    const noCsrf = await fetch(`${origin}/api/trust`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session: sessionId, trusted: true }),
+    });
+    assert.equal(noCsrf.status, 403);
+
+    const wrongCsrf = await fetch(`${origin}/api/trust`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Preview-Csrf": "0".repeat(instance.csrfToken.length),
+      },
+      body: JSON.stringify({ session: sessionId, trusted: true }),
+    });
+    assert.equal(wrongCsrf.status, 403);
+
+    const crossSiteTrust = await fetch(`${origin}/api/trust`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Preview-Csrf": instance.csrfToken,
+        "Sec-Fetch-Site": "cross-site",
+      },
+      body: JSON.stringify({ session: sessionId, trusted: true }),
+    });
+    assert.equal(crossSiteTrust.status, 403);
+
+    // Oversized /api/open body (> 64 KB) must return 413
+    const hugeResp = await fetch(`${origin}/api/open`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Preview-Token": instance.token,
+      },
+      body: JSON.stringify({ file: "a".repeat(70_000) }),
+    });
+    assert.equal(hugeResp.status, 413);
+
+    // /kate-md-preview rejects script-breakout / protocol-relative targets
+    const injectTarget = await fetch(
+      `${origin}/kate-md-preview?target=${encodeURIComponent(`/s/${sessionId}/</script><script>alert(1)</script>`)}`
+    );
+    assert.equal(injectTarget.status, 400);
+
+    const protoRelTarget = await fetch(
+      `${origin}/kate-md-preview?target=${encodeURIComponent("//evil.example/a.md")}`
+    );
+    assert.equal(protoRelTarget.status, 400);
+  } finally {
+    await new Promise((resolve) => instance.server.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("security: VS Code-style workspace trust blocks remote images by default, persists trust, keeps scripts & HTTP blocked, and honors offline mode", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kate-md-sec-trust-"));
+  const trustFile = path.join(tmpDir, "config", "trusted.json");
+  const repoDir = path.join(tmpDir, "repo");
+  const subDir = path.join(repoDir, "docs");
+  fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+  fs.mkdirSync(subDir, { recursive: true });
+  const mdFile = path.join(subDir, "guide.md");
+  fs.writeFileSync(
+    mdFile,
+    [
+      "# Trust Flow",
+      "",
+      "![npm badge](https://img.shields.io/npm/v/kate-md-preview)",
+      "![plain http](http://insecure.example/logo.png)",
+      "![local pic](local.png)",
+      '<script>window.__pwned = true;</script>',
+    ].join("\n")
+  );
+
+  const trustStore = createTrustStore({ filePath: trustFile, persist: true });
+  const instance = await startServer({
+    port: 0,
+    writeState: false,
+    idleTimeoutMs: 0,
+    trustStore,
+  });
+
+  try {
+    const url = instance.openFile(mdFile);
+    const parsed = new URL(url);
+    const origin = parsed.origin;
+    const sessionId = parsed.pathname.split("/")[2];
+
+    // 1. Default untrusted state
+    const resp1 = await fetch(url);
+    assert.equal(resp1.status, 200);
+    const csp1 = resp1.headers.get("content-security-policy") || "";
+    assert.match(csp1, /script-src 'self'/);
+    assert.match(csp1, /img-src 'self' data:/);
+    assert.match(csp1, /frame-ancestors 'none'/);
+    assert.equal(resp1.headers.get("referrer-policy"), "no-referrer");
+    assert.equal(resp1.headers.get("cross-origin-resource-policy"), "same-origin");
+    assert.equal(resp1.headers.get("x-frame-options"), "DENY");
+
+    const html1 = await resp1.text();
+    assert.match(html1, /data-trusted="false"/);
+    assert.match(html1, /data-remote-images="1"/);
+    assert.match(html1, /id="trust-btn"/);
+    assert.match(html1, /data-remote-blocked="true"/);
+    assert.doesNotMatch(html1, /https:\/\/img\.shields\.io/);
+    assert.doesNotMatch(html1, /http:\/\/insecure\.example/);
+    assert.doesNotMatch(html1, /__pwned/);
+    assert.doesNotMatch(html1, /<script(?![^>]*\bsrc=)/i, "page must have zero inline scripts");
+    assert.match(html1, /<img src="local\.png" alt="local pic"/);
+
+    // 2. Click Trust button -> POST /api/trust
+    const trustResp = await fetch(`${origin}/api/trust`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Preview-Csrf": instance.csrfToken,
+      },
+      body: JSON.stringify({ session: sessionId, trusted: true }),
+    });
+    assert.equal(trustResp.status, 200);
+    assert.deepEqual(await trustResp.json(), { ok: true, trusted: true });
+
+    // Trust persists to disk (0600 on POSIX) and survives reload
+    assert.ok(fs.existsSync(trustFile));
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(trustFile).mode & 0o777, 0o600);
+    }
+    const reloadedStore = createTrustStore({ filePath: trustFile, persist: true });
+    assert.equal(reloadedStore.isTrusted(repoDir), true);
+
+    // Reloading preview allows HTTPS images with no-referrer, while still blocking HTTP & scripts
+    const resp2 = await fetch(url);
+    assert.equal(resp2.status, 200);
+    const csp2 = resp2.headers.get("content-security-policy") || "";
+    assert.match(csp2, /img-src 'self' https: data:/);
+    assert.match(csp2, /script-src 'self'/);
+    const html2 = await resp2.text();
+    assert.match(html2, /data-trusted="true"/);
+    assert.match(
+      html2,
+      /<img src="https:\/\/img\.shields\.io\/npm\/v\/kate-md-preview"[^>]*referrerpolicy="no-referrer"/
+    );
+    assert.doesNotMatch(html2, /http:\/\/insecure\.example/);
+    assert.doesNotMatch(html2, /__pwned/);
+
+    // 3. Offline mode via /api/open overrides trust for that session without deleting persisted trust
+    const offlineOpen = await fetch(`${origin}/api/open`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Preview-Token": instance.token,
+      },
+      body: JSON.stringify({ file: mdFile, offline: true }),
+    });
+    assert.equal(offlineOpen.status, 200);
+    assert.equal((await offlineOpen.json()).trusted, false);
+
+    const offlinePage = await fetch(url);
+    assert.match(offlinePage.headers.get("content-security-policy") || "", /img-src 'self' data:/);
+    const offlineTrustTry = await fetch(`${origin}/api/trust`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Preview-Csrf": instance.csrfToken,
+      },
+      body: JSON.stringify({ session: sessionId, trusted: true }),
+    });
+    assert.equal(offlineTrustTry.status, 409);
+
+    // Clear session offline flag and revoke trust cleanly
+    await fetch(`${origin}/api/open`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Preview-Token": instance.token,
+      },
+      body: JSON.stringify({ file: mdFile }),
+    });
+    const revokeResp = await fetch(`${origin}/api/trust`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Preview-Csrf": instance.csrfToken,
+      },
+      body: JSON.stringify({ session: sessionId, trusted: false }),
+    });
+    assert.equal(revokeResp.status, 200);
+    assert.deepEqual(await revokeResp.json(), { ok: true, trusted: false });
+
+    const resp3 = await fetch(url);
+    assert.match(resp3.headers.get("content-security-policy") || "", /img-src 'self' data:/);
+    assert.doesNotMatch(await resp3.text(), /https:\/\/img\.shields\.io/);
+
+    // 4. instance.trustFile() on a nested file trusts the enclosing Git repo root
+    assert.equal(instance.trustFile(mdFile, true), true);
+    assert.equal(trustStore.isTrusted(repoDir), true);
+  } finally {
+    await new Promise((resolve) => instance.server.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

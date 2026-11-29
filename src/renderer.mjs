@@ -1,8 +1,10 @@
+import crypto from "node:crypto";
 import MarkdownIt from "markdown-it";
 import GitHubAlerts from "markdown-it-github-alerts";
 import taskLists from "markdown-it-task-lists";
 import hljs from "highlight.js";
 import katex from "katex";
+import sanitizeHtml from "sanitize-html";
 import { render as peleRender } from "pele";
 
 const PELE_LIMITS = {
@@ -10,6 +12,34 @@ const PELE_LIMITS = {
   maxEdges: 500,
   outputLimit: 1_000_000,
 };
+
+const KATEX_OPTIONS = {
+  throwOnError: false,
+  strict: "ignore",
+  trust: false,
+  maxSize: 20,
+  maxExpand: 1000,
+};
+
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[a-zA-Z0-9+/=\s]+$/i;
+const REMOTE_URL_RE = /^(?:https?:)?\/\//i;
+const SAFE_LINK_SCHEME_RE = /^(?:https?:|mailto:)/i;
+const ANY_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+const ALLOWED_TAGS = [
+  "h1", "h2", "h3", "h4", "h5", "h6",
+  "p", "div", "span", "br", "hr",
+  "blockquote", "pre", "code",
+  "ul", "ol", "li", "dl", "dt", "dd",
+  "table", "thead", "tbody", "tfoot", "tr", "th", "td",
+  "details", "summary",
+  "strong", "b", "em", "i", "u", "del", "s", "ins", "mark",
+  "sub", "sup", "kbd", "abbr", "cite", "q", "samp", "var",
+  "a", "img", "picture", "source", "figure", "figcaption",
+  "input",
+  // Safe subset needed for markdown-it-github-alerts octicons only
+  "svg", "path",
+];
 
 function escapeHtml(str) {
   return String(str)
@@ -27,6 +57,50 @@ function githubSlugify(text) {
     .replace(/\s+/g, "-");
 }
 
+function isRemoteUrl(raw) {
+  return REMOTE_URL_RE.test(String(raw || "").trim());
+}
+
+function isSafeLinkHref(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("#") || trimmed.startsWith("/") || trimmed.startsWith("./") || trimmed.startsWith("../")) {
+    return !trimmed.startsWith("//");
+  }
+  if (SAFE_LINK_SCHEME_RE.test(trimmed)) return true;
+  // Relative path without scheme (e.g., "OPERATIONS.md#section")
+  return !ANY_SCHEME_RE.test(trimmed);
+}
+
+function classifyImageSrc(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return { kind: "invalid" };
+  if (/^https:\/\//i.test(trimmed)) return { kind: "remote-https", value: trimmed };
+  if (/^http:\/\//i.test(trimmed) || trimmed.startsWith("//")) return { kind: "remote-insecure", value: trimmed };
+  if (/^data:/i.test(trimmed)) {
+    return SAFE_DATA_IMAGE_RE.test(trimmed) ? { kind: "data-safe", value: trimmed } : { kind: "invalid" };
+  }
+  if (ANY_SCHEME_RE.test(trimmed)) return { kind: "invalid" };
+  return { kind: "local", value: trimmed };
+}
+
+function sanitizePeleSvg(svg) {
+  // Defense-in-depth over pele's already constrained SVG output (links: false, images: false)
+  return String(svg)
+    .replace(/<script\b[\s\S]*?<\/script>/gi, "")
+    .replace(/<foreignObject\b[\s\S]*?<\/foreignObject>/gi, "")
+    .replace(/<(?:iframe|object|embed)\b[\s\S]*?(?:<\/(?:iframe|object|embed)>|\/>)/gi, "")
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(/\b(?:xlink:)?href\s*=\s*(?:"\s*(?:javascript|vbscript|data):[^"]*"|'\s*(?:javascript|vbscript|data):[^']*')/gi, "");
+}
+
+function registerTrustedSlot(env, html, tag = "div") {
+  const idx = env.__trustedSlots.length;
+  env.__trustedSlots.push(html);
+  const slotId = `${env.__slotNonce}-${idx}`;
+  return `<${tag} data-kmp-slot="${slotId}"></${tag}>`;
+}
+
 function isValidMathDelim(state, pos) {
   const max = state.posMax;
   const prevChar = pos > 0 ? state.src.charCodeAt(pos - 1) : -1;
@@ -35,15 +109,13 @@ function isValidMathDelim(state, pos) {
   let canOpen = true;
   let canClose = true;
 
-  // Reject closing if preceded by space/tab, or followed by a digit (e.g. $5 and $10)
   if (
-    prevChar === 0x20 /* space */ ||
-    prevChar === 0x09 /* tab */ ||
-    (nextChar >= 0x30 /* 0 */ && nextChar <= 0x39 /* 9 */)
+    prevChar === 0x20 ||
+    prevChar === 0x09 ||
+    (nextChar >= 0x30 && nextChar <= 0x39)
   ) {
     canClose = false;
   }
-  // Reject opening if followed by space/tab
   if (nextChar === 0x20 || nextChar === 0x09) {
     canOpen = false;
   }
@@ -54,7 +126,6 @@ function isValidMathDelim(state, pos) {
 function mathInline(state, silent) {
   if (state.src[state.pos] !== "$") return false;
 
-  // Handle $$...$$ inline display math
   if (state.src[state.pos + 1] === "$") {
     const start = state.pos + 2;
     let match = start;
@@ -177,25 +248,25 @@ function katexPlugin(md) {
     alt: ["paragraph", "reference", "blockquote", "list"],
   });
 
-  md.renderer.rules.math_inline = (tokens, idx) => {
+  md.renderer.rules.math_inline = (tokens, idx, _options, env) => {
     try {
-      return katex.renderToString(tokens[idx].content, {
+      const rendered = katex.renderToString(tokens[idx].content, {
+        ...KATEX_OPTIONS,
         displayMode: false,
-        throwOnError: false,
-        strict: "ignore",
       });
+      return registerTrustedSlot(env, rendered, "span");
     } catch (err) {
       return `<code class="katex-fallback-error" title="${escapeHtml(err.message)}">${escapeHtml(tokens[idx].content)}</code>`;
     }
   };
 
-  md.renderer.rules.math_block = (tokens, idx) => {
+  md.renderer.rules.math_block = (tokens, idx, _options, env) => {
     try {
-      return `<div class="math-block">${katex.renderToString(tokens[idx].content, {
+      const rendered = `<div class="math-block">${katex.renderToString(tokens[idx].content, {
+        ...KATEX_OPTIONS,
         displayMode: true,
-        throwOnError: false,
-        strict: "ignore",
-      })}</div>\n`;
+      })}</div>`;
+      return `${registerTrustedSlot(env, rendered, "div")}\n`;
     } catch (err) {
       return `<pre class="katex-fallback-error"><code>${escapeHtml(tokens[idx].content)}</code></pre>\n`;
     }
@@ -263,14 +334,19 @@ function createMarkdownRenderer() {
       const code = token.content;
       const diagramIdx = (env.__mermaidCount = (env.__mermaidCount || 0) + 1);
       try {
+        // Explicitly disable diagram links and external images for untrusted Markdown safety
         const result = peleRender(code, {
           ...PELE_LIMITS,
           idPrefix: `pele-${diagramIdx}`,
+          links: false,
+          images: false,
         });
         const minWidthStyle = result.width
           ? ` style="min-width: ${Math.min(Math.ceil(result.width * 0.75), 900)}px"`
           : "";
-        return `<div class="pele-mermaid"><div class="pele-mermaid-diagram"${minWidthStyle}>${result.svg}</div></div>\n`;
+        const safeSvg = sanitizePeleSvg(result.svg);
+        const wrapped = `<div class="pele-mermaid"><div class="pele-mermaid-diagram"${minWidthStyle}>${safeSvg}</div></div>`;
+        return `${registerTrustedSlot(env, wrapped, "div")}\n`;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return (
@@ -284,11 +360,11 @@ function createMarkdownRenderer() {
 
     if (info === "math") {
       try {
-        return `<div class="math-block">${katex.renderToString(token.content.trim(), {
+        const rendered = `<div class="math-block">${katex.renderToString(token.content.trim(), {
+          ...KATEX_OPTIONS,
           displayMode: true,
-          throwOnError: false,
-          strict: "ignore",
-        })}</div>\n`;
+        })}</div>`;
+        return `${registerTrustedSlot(env, rendered, "div")}\n`;
       } catch (err) {
         return `<pre class="katex-fallback-error"><code>${escapeHtml(token.content)}</code></pre>\n`;
       }
@@ -302,11 +378,186 @@ function createMarkdownRenderer() {
 
 const md = createMarkdownRenderer();
 
-export function renderMarkdown(source) {
-  const env = {};
-  const html = md.render(source, env);
+function sanitizeRenderedHtml(rawHtml, { slotNonce, allowRemoteImages }) {
+  let remoteImages = 0;
+  let blockedRemoteImages = 0;
+  const slotPrefix = `${slotNonce}-`;
+
+  const clean = sanitizeHtml(rawHtml, {
+    allowedTags: ALLOWED_TAGS,
+    allowedAttributes: {
+      a: ["href", "id", "name", "title", "target", "rel"],
+      img: ["src", "alt", "title", "width", "height", "align", "loading", "decoding", "class", "referrerpolicy"],
+      source: ["srcset", "media", "type"],
+      div: ["align", "id", "class", "data-kmp-slot"],
+      span: ["class", "title", "data-kmp-slot", "data-remote-blocked"],
+      p: ["align", "id", "class"],
+      h1: ["id", "align"],
+      h2: ["id", "align"],
+      h3: ["id", "align"],
+      h4: ["id", "align"],
+      h5: ["id", "align"],
+      h6: ["id", "align"],
+      th: ["align", "colspan", "rowspan"],
+      td: ["align", "colspan", "rowspan"],
+      details: ["open"],
+      ol: ["start", "reversed", "type"],
+      ul: ["class"],
+      li: ["class"],
+      pre: ["class"],
+      code: ["class"],
+      abbr: ["title"],
+      input: ["type", "disabled", "checked", "class"],
+      svg: ["viewBox", "width", "height", "class", "aria-hidden", "version"],
+      path: ["d", "fill", "fill-rule", "clip-rule"],
+    },
+    allowedSchemes: ["http", "https", "mailto"],
+    allowedSchemesByTag: {
+      img: ["https", "data"],
+    },
+    allowProtocolRelative: false,
+    disallowedTagsMode: "discard",
+    nonTextTags: ["style", "script", "textarea", "option", "noscript", "iframe", "object", "embed", "foreignobject"],
+    exclusiveFilter(frame) {
+      // Only permit disabled checkboxes (for GFM task lists)
+      if (frame.tag === "input" && frame.attribs.type !== "checkbox") {
+        return true;
+      }
+      // Only permit alert octicon SVGs (strip arbitrary user-supplied inline <svg>)
+      if (frame.tag === "svg" && !/\bocticon\b/.test(frame.attribs.class || "")) {
+        return true;
+      }
+      return false;
+    },
+    transformTags: {
+      a(tagName, attribs) {
+        const next = { ...attribs };
+        if (next.href && !isSafeLinkHref(next.href)) {
+          delete next.href;
+        }
+        if (next.href && isRemoteUrl(next.href)) {
+          next.rel = "noopener noreferrer";
+          if (!next.target) next.target = "_blank";
+        } else if (next.target === "_blank") {
+          next.rel = "noopener noreferrer";
+        }
+        return { tagName, attribs: next };
+      },
+      img(tagName, attribs) {
+        const next = { ...attribs };
+        const info = classifyImageSrc(next.src);
+        if (info.kind === "remote-https") {
+          remoteImages++;
+          if (!allowRemoteImages) {
+            blockedRemoteImages++;
+            const label = next.alt ? `Remote image blocked: ${next.alt}` : "Remote image blocked";
+            return {
+              tagName: "span",
+              attribs: {
+                class: "kmp-blocked-img",
+                "data-remote-blocked": "true",
+                title: "Remote image blocked for privacy — click Trust in the topbar to allow HTTPS images",
+              },
+              text: label,
+            };
+          }
+          next.src = info.value;
+          next.referrerpolicy = "no-referrer";
+        } else if (info.kind === "remote-insecure") {
+          // Block insecure plain HTTP remote images (matches VS Code Strict)
+          blockedRemoteImages++;
+          const label = next.alt ? `Insecure HTTP image blocked: ${next.alt}` : "Insecure HTTP image blocked";
+          return {
+            tagName: "span",
+            attribs: {
+              class: "kmp-blocked-img",
+              "data-remote-blocked": "true",
+              title: "Insecure HTTP image blocked — only HTTPS remote images are allowed in trusted folders",
+            },
+            text: label,
+          };
+        } else if (info.kind === "invalid") {
+          delete next.src;
+        }
+        return { tagName, attribs: next };
+      },
+      source(tagName, attribs) {
+        const next = { ...attribs };
+        if (next.srcset) {
+          const candidates = next.srcset.split(",").map((s) => s.trim()).filter(Boolean);
+          const safe = [];
+          for (const entry of candidates) {
+            const [urlPart, ...rest] = entry.split(/\s+/);
+            const info = classifyImageSrc(urlPart);
+            if (info.kind === "remote-https") {
+              remoteImages++;
+              if (allowRemoteImages) safe.push([info.value, ...rest].join(" "));
+              else blockedRemoteImages++;
+            } else if (info.kind === "remote-insecure") {
+              blockedRemoteImages++;
+            } else if (info.kind === "local" || info.kind === "data-safe") {
+              safe.push(entry);
+            }
+          }
+          if (safe.length > 0) next.srcset = safe.join(", ");
+          else delete next.srcset;
+        }
+        return { tagName, attribs: next };
+      },
+      input(tagName, attribs) {
+        if (attribs.type !== "checkbox") return { tagName, attribs: {} };
+        const next = {
+          type: "checkbox",
+          disabled: "",
+          class: "task-list-item-checkbox",
+        };
+        if ("checked" in attribs) next.checked = "";
+        return { tagName, attribs: next };
+      },
+      div(tagName, attribs) {
+        const next = { ...attribs };
+        if (next["data-kmp-slot"] && !next["data-kmp-slot"].startsWith(slotPrefix)) {
+          delete next["data-kmp-slot"];
+        }
+        return { tagName, attribs: next };
+      },
+      span(tagName, attribs) {
+        const next = { ...attribs };
+        if (next["data-kmp-slot"] && !next["data-kmp-slot"].startsWith(slotPrefix)) {
+          delete next["data-kmp-slot"];
+        }
+        return { tagName, attribs: next };
+      },
+    },
+    allowedStyles: {},
+  });
+
+  return { clean, remoteImages, blockedRemoteImages };
+}
+
+export function renderMarkdown(source, { allowRemoteImages = false } = {}) {
+  const slotNonce = crypto.randomBytes(12).toString("hex");
+  const env = {
+    __slotNonce: slotNonce,
+    __trustedSlots: [],
+  };
+
+  const rawHtml = md.render(source, env);
+  const { clean, remoteImages, blockedRemoteImages } = sanitizeRenderedHtml(rawHtml, {
+    slotNonce,
+    allowRemoteImages,
+  });
+
+  const slotRe = new RegExp(
+    `<(?:div|span) data-kmp-slot="${slotNonce}-(\\d+)"><\\/(?:div|span)>`,
+    "g"
+  );
+  const html = clean.replace(slotRe, (_match, idxStr) => env.__trustedSlots[Number(idxStr)] || "");
+
   return {
     html,
     title: env.__firstTitle || null,
+    remoteImages,
+    blockedRemoteImages,
   };
 }
