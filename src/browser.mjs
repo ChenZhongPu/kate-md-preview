@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { promisify } from "node:util";
 
@@ -325,11 +325,11 @@ export function resolveBrowserLaunch({
     const bin = findChromiumBrowser({ platform, env, existsSync, findInPath, preferred });
     if (!bin) return null;
     const launchTarget = appUrl || url;
-    const args =
-      platform === "linux"
-        ? ["--class=kate-md-preview", `--app=${launchTarget}`]
-        : [`--app=${launchTarget}`];
-    return { kind: "chromium", cmd: bin, args };
+    // Do NOT pass --class= on Linux: Chromium applies --class process-wide on its
+    // shared default profile, which would hijack the taskbar icon/app_id of normal
+    // Chrome windows opened afterwards. The fixed /kate-md-preview --app= URL
+    // already gets its own per-window app_id (chrome-127.0.0.1__kate-md-preview-Default).
+    return { kind: "chromium", cmd: bin, args: [`--app=${launchTarget}`] };
   };
 
   const tryFirefox = () => {
@@ -396,17 +396,97 @@ export function resolveBrowserLaunch({
   return { kind: "default", cmd: "xdg-open", args: [url] };
 }
 
+const LINUX_DISPLAY_KEYS = new Set([
+  "WAYLAND_DISPLAY",
+  "DISPLAY",
+  "XDG_SESSION_TYPE",
+  "XDG_CURRENT_DESKTOP",
+]);
+
+function defaultReadSystemdUserEnv(env = process.env) {
+  try {
+    return execFileSync("systemctl", ["--user", "show-environment"], {
+      env,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 500,
+    });
+  } catch {
+    return "";
+  }
+}
+
+export function resolveLinuxDisplayEnv({
+  platform = process.platform,
+  env = process.env,
+  existsSync = fs.existsSync,
+  readdirSync = fs.readdirSync,
+  lstatSync = fs.lstatSync,
+  readSystemdEnv = () => defaultReadSystemdUserEnv(env),
+} = {}) {
+  if (platform !== "linux") return null;
+  // Never hijack a direct SSH session; inside tmux, SSH_CONNECTION often remains stale
+  // after detaching SSH and re-attaching locally from a desktop terminal.
+  if (env.SSH_TTY || (!env.TMUX && (env.SSH_CONNECTION || env.SSH_CLIENT))) return null;
+
+  const waylandName = env.WAYLAND_DISPLAY;
+  const hasUsableWayland = Boolean(waylandName) && (
+    path.isAbsolute(waylandName) ||
+    !env.XDG_RUNTIME_DIR ||
+    existsSync(path.join(env.XDG_RUNTIME_DIR, waylandName))
+  );
+  if (hasUsableWayland || env.DISPLAY) return null;
+
+  const recovered = {};
+  const rawSystemd = readSystemdEnv();
+  if (rawSystemd) {
+    for (const line of rawSystemd.split(/\r?\n/)) {
+      const eq = line.indexOf("=");
+      if (eq === -1) continue;
+      const key = line.slice(0, eq);
+      const value = line.slice(eq + 1);
+      if (LINUX_DISPLAY_KEYS.has(key) && value) {
+        recovered[key] = value;
+      }
+    }
+  }
+
+  if (!recovered.WAYLAND_DISPLAY && !recovered.DISPLAY && env.XDG_RUNTIME_DIR) {
+    try {
+      const entries = readdirSync(env.XDG_RUNTIME_DIR).filter((name) => /^wayland-\d+$/.test(name)).sort();
+      for (const name of entries) {
+        try {
+          if (lstatSync(path.join(env.XDG_RUNTIME_DIR, name)).isSocket()) {
+            recovered.WAYLAND_DISPLAY = name;
+            recovered.XDG_SESSION_TYPE = "wayland";
+            break;
+          }
+        } catch {
+          // continue
+        }
+      }
+    } catch {
+      // ignore unreadable runtime dir
+    }
+  }
+
+  if (!recovered.WAYLAND_DISPLAY && !recovered.DISPLAY) return null;
+  return { ...env, ...recovered };
+}
+
 export async function openPreviewUrl({ url, appUrl, appMode }) {
   const launch = resolveBrowserLaunch({ url, appUrl, appMode });
   if (process.platform === "win32" && launch.kind === "default") {
     await execFileAsync(launch.cmd, launch.args, { env: launch.env, windowsHide: true });
     return launch;
   }
+  const spawnEnv = launch.env || resolveLinuxDisplayEnv({ env: process.env });
   const child = spawn(launch.cmd, launch.args, {
     detached: true,
     stdio: "ignore",
+    ...(spawnEnv ? { env: spawnEnv } : {}),
   });
-  child.unref();
   await once(child, "spawn");
+  child.unref();
   return launch;
 }

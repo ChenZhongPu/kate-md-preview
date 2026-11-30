@@ -30,6 +30,7 @@ import {
   ensureFirefoxAppProfile,
   normalizeAppMode,
   resolveBrowserLaunch,
+  resolveLinuxDisplayEnv,
 } from "../src/browser.mjs";
 import { createFormatter, supportsColor, supportsUnicode } from "../src/terminal.mjs";
 
@@ -512,6 +513,62 @@ test("browser launcher resolves Windows Edge, Firefox chromeless profile, and ma
   assert.match(winDefault.args.at(-1), /-FilePath \$env:KATE_MD_PREVIEW_OPEN_URL/);
   assert.ok(winDefault.args.every((argument) => !argument.includes(winOptions.url)));
   assert.equal(winDefault.env.KATE_MD_PREVIEW_OPEN_URL, winOptions.url);
+
+  // Linux: Chromium --app must not pass process-global --class= (would hijack normal Chrome icon)
+  const linuxChrome = resolveBrowserLaunch({
+    url,
+    appUrl,
+    appMode: "auto",
+    platform: "linux",
+    existsSync: (p) => p === "/usr/bin/google-chrome-stable",
+    findInPath: () => null,
+  });
+  assert.equal(linuxChrome.kind, "chromium");
+  assert.equal(linuxChrome.cmd, "/usr/bin/google-chrome-stable");
+  assert.deepEqual(linuxChrome.args, [`--app=${appUrl}`]);
+
+  // Linux: recover missing/stale display vars (e.g. inside tmux) without touching SSH or healthy GUI sessions
+  assert.equal(
+    resolveLinuxDisplayEnv({
+      platform: "linux",
+      env: { WAYLAND_DISPLAY: "wayland-1", XDG_RUNTIME_DIR: "/run/user/1000" },
+      existsSync: () => true,
+      readSystemdEnv: () => { throw new Error("should not query systemd when display is healthy"); },
+    }),
+    null
+  );
+  assert.equal(
+    resolveLinuxDisplayEnv({
+      platform: "linux",
+      env: { SSH_CONNECTION: "1.2.3.4 1234 5.6.7.8 22", XDG_RUNTIME_DIR: "/run/user/1000" },
+      readSystemdEnv: () => "WAYLAND_DISPLAY=wayland-1\nDISPLAY=:1\n",
+    }),
+    null
+  );
+  const tmuxRecovered = resolveLinuxDisplayEnv({
+    platform: "linux",
+    env: {
+      TMUX: "/tmp/tmux-1000/default,1,0",
+      SSH_CONNECTION: "100.102.78.24 54760 100.120.252.6 22",
+      XDG_RUNTIME_DIR: "/run/user/1000",
+      XDG_SESSION_TYPE: "tty",
+    },
+    readSystemdEnv: () => "DISPLAY=:1\nWAYLAND_DISPLAY=wayland-1\nXDG_SESSION_TYPE=wayland\nXDG_CURRENT_DESKTOP=KDE\n",
+  });
+  assert.equal(tmuxRecovered.WAYLAND_DISPLAY, "wayland-1");
+  assert.equal(tmuxRecovered.DISPLAY, ":1");
+  assert.equal(tmuxRecovered.XDG_SESSION_TYPE, "wayland");
+
+  const staleWaylandRecovered = resolveLinuxDisplayEnv({
+    platform: "linux",
+    env: { WAYLAND_DISPLAY: "wayland-0", XDG_RUNTIME_DIR: "/run/user/1000" },
+    existsSync: (p) => p === "/run/user/1000/wayland-1",
+    readSystemdEnv: () => "",
+    readdirSync: () => ["wayland-1", "wayland-1.lock"],
+    lstatSync: () => ({ isSocket: () => true }),
+  });
+  assert.equal(staleWaylandRecovered.WAYLAND_DISPLAY, "wayland-1");
+  assert.equal(staleWaylandRecovered.XDG_SESSION_TYPE, "wayland");
 
   // Linux: falls back to Firefox chromeless profile when Chromium is absent
   const linuxFf = resolveBrowserLaunch({
