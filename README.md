@@ -8,7 +8,19 @@ A lightweight, **editor-agnostic** local GitHub-style Markdown live previewer (`
 
 Originally built as a non-invasive upgrade for KDE Kate's Markdown preview, the core server and CLI are completely independent of any editor.
 
-![Side-by-side Markdown editing with kate-md-preview](example.png)
+## Read coding agent documents as they change
+
+When Claude Code, Codex, or OpenCode creates a `PLAN.md`, open it in a separate preview window.
+
+```bash
+npx kate-md-preview --app PLAN.md
+```
+
+Keep reading while the agent edits the file. The preview refreshes as the agent saves and preserves your scroll position. Use the same command for `DESIGN.md`, `ARCHITECTURE.md`, `REPORT.md`, `README.md`, or any Markdown experiment report or code review.
+
+<div align="center">
+  <img src="app.png" width="640" alt="Live Markdown preview for a coding agent workflow" />
+</div>
 
 ## Features
 
@@ -24,6 +36,8 @@ Originally built as a non-invasive upgrade for KDE Kate's Markdown preview, the 
 - **Standard / Full width toggle**: Defaults to GitHub's comfortable `1012px` centered reading column, with a one-click full-width toggle (Notion-style) for wide tables, code blocks, and large Mermaid diagrams.
 - **Content zoom controls**: Compact zoom pill (`70%`–`200%`) in the topbar with `Ctrl+=`, `Ctrl+-`, `Ctrl+0`, and `Ctrl+Wheel` support—scales the document cleanly while keeping the topbar and outline crisp.
 - **OS right-click menu & standalone CLI**: Register **Markdown Preview** in Linux, macOS, and Windows file managers via `install-menu`, launch from any terminal or editor, or optionally enable KDE Kate External Tools.
+
+![Side-by-side Markdown editing with kate-md-preview](example.png)
 
 ## Requirements
 
