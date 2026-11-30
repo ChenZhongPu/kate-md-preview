@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
 import MarkdownIt from "markdown-it";
+import GithubSlugger, { slug as githubSlug } from "github-slugger";
 import GitHubAlerts from "markdown-it-github-alerts";
+import footnotes from "markdown-it-footnote";
 import taskLists from "markdown-it-task-lists";
 import hljs from "highlight.js";
 import katex from "katex";
@@ -30,7 +32,7 @@ const ANY_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
 const ALLOWED_TAGS = [
   "h1", "h2", "h3", "h4", "h5", "h6",
-  "p", "div", "span", "br", "hr",
+  "p", "div", "span", "section", "br", "hr",
   "blockquote", "pre", "code",
   "ul", "ol", "li", "dl", "dt", "dd",
   "table", "thead", "tbody", "tfoot", "tr", "th", "td",
@@ -85,14 +87,6 @@ function escapeHtml(str) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
-}
-
-function githubSlugify(text) {
-  return text
-    .trim()
-    .toLowerCase()
-    .replace(/[\u2000-\u206F\u2E00-\u2E7F\\'!"#$%&()*+,./:;<=>?@[\]^`{|}~]/g, "")
-    .replace(/\s+/g, "-");
 }
 
 function isRemoteUrl(raw) {
@@ -341,12 +335,12 @@ function headingAnchorsPlugin(md) {
             .join("")
         : inlineToken.content;
 
-      const baseSlug = githubSlugify(plainText) || "section";
-      if (!env.__slugCounts) env.__slugCounts = new Map();
-      const count = env.__slugCounts.get(baseSlug) || 0;
-      env.__slugCounts.set(baseSlug, count + 1);
-      const rawSlug = count === 0 ? baseSlug : `${baseSlug}-${count}`;
-      const slug = sanitizeDomId(rawSlug);
+      const heading = githubSlug(plainText.trim()) ? plainText.trim() : "section";
+      let slug;
+      do {
+        slug = sanitizeDomId(env.slugger.slug(heading));
+      } while (env.headingIds.has(slug));
+      env.headingIds.add(slug);
 
       tokens[idx].attrSet("id", slug);
       if (!env.__firstTitle && tokens[idx].tag === "h1" && plainText.trim()) {
@@ -376,6 +370,7 @@ function createMarkdownRenderer() {
 
   md.use(katexPlugin);
   md.use(GitHubAlerts);
+  md.use(footnotes);
   md.use(taskLists, { enabled: false, label: true });
   md.use(headingAnchorsPlugin);
 
@@ -432,11 +427,20 @@ function createMarkdownRenderer() {
 
 const md = createMarkdownRenderer();
 
-function sanitizeRenderedHtml(rawHtml, { slotNonce, securityLevel }) {
+function sanitizeRenderedHtml(rawHtml, { slotNonce, securityLevel, rootUrl }) {
   const slotPrefix = `${slotNonce}-`;
   const countPrefix = `${slotNonce}:`;
   const allowLocalHttp = securityLevel === PREVIEW_SECURITY.LOCAL_HTTP;
   const allowHttps = allowLocalHttp || securityLevel === PREVIEW_SECURITY.HTTPS;
+
+  function scopedUrl(value) {
+    if (!rootUrl || !value.startsWith("/") || value.startsWith("//") || /[\\\u0000-\u001f]/.test(value)) {
+      return value;
+    }
+    const base = "http://preview.invalid";
+    const url = new URL(value, base);
+    return url.origin === base ? `${rootUrl}${url.pathname}${url.search}${url.hash}` : value;
+  }
 
   function isAllowedNetworkImage(kind) {
     return (kind === "remote-https" && allowHttps) || (kind === "local-http" && allowLocalHttp);
@@ -460,7 +464,10 @@ function sanitizeRenderedHtml(rawHtml, { slotNonce, securityLevel }) {
   const sanitized = sanitizeHtml(rawHtml, {
     allowedTags: ALLOWED_TAGS,
     allowedAttributes: {
-      a: ["href", "id", "name", "title", "target", "rel"],
+      a: ["href", "id", "name", "title", "target", "rel", "class"],
+      hr: ["class"],
+      section: ["class"],
+      sup: ["class"],
       img: [
         "src", "alt", "title", "width", "height", "align",
         "loading", "decoding", "class", "referrerpolicy",
@@ -481,7 +488,7 @@ function sanitizeRenderedHtml(rawHtml, { slotNonce, securityLevel }) {
       details: ["open"],
       ol: ["start", "reversed", "type"],
       ul: ["class"],
-      li: ["class"],
+      li: ["class", "id"],
       pre: ["class"],
       code: ["class"],
       abbr: ["title"],
@@ -514,6 +521,7 @@ function sanitizeRenderedHtml(rawHtml, { slotNonce, securityLevel }) {
         if (next.href && !isSafeLinkHref(next.href)) {
           delete next.href;
         }
+        if (next.href) next.href = scopedUrl(next.href.trim());
         if (next.href && isRemoteUrl(next.href)) {
           next.rel = "noopener noreferrer";
           if (!next.target) next.target = "_blank";
@@ -554,6 +562,8 @@ function sanitizeRenderedHtml(rawHtml, { slotNonce, securityLevel }) {
           next["data-kmp-rm"] = `${countPrefix}1`;
         } else if (info.kind === "invalid") {
           delete next.src;
+        } else if (info.kind === "local") {
+          next.src = scopedUrl(info.value);
         }
         return { tagName, attribs: next };
       },
@@ -572,7 +582,7 @@ function sanitizeRenderedHtml(rawHtml, { slotNonce, securityLevel }) {
             if (info.kind === "remote-insecure" || (selectable && !isAllowedNetworkImage(info.kind))) {
               srcBlocked++;
             } else if (info.value) {
-              safe.push(info.value + (w ? ` ${w}w` : "") + (h ? ` ${h}h` : "") + (d ? ` ${d}x` : ""));
+              safe.push(scopedUrl(info.value) + (w ? ` ${w}w` : "") + (h ? ` ${h}h` : "") + (d ? ` ${d}x` : ""));
             }
           }
           if (safe.length > 0) next.srcset = safe.join(", ");
@@ -613,6 +623,7 @@ function sanitizeRenderedHtml(rawHtml, { slotNonce, securityLevel }) {
         return { tagName, attribs: next };
       },
       p: idSanitizerTransform,
+      li: idSanitizerTransform,
       h1: idSanitizerTransform,
       h2: idSanitizerTransform,
       h3: idSanitizerTransform,
@@ -644,17 +655,22 @@ function sanitizeRenderedHtml(rawHtml, { slotNonce, securityLevel }) {
 export function renderMarkdown(source, {
   allowRemoteImages = false,
   securityLevel = allowRemoteImages ? PREVIEW_SECURITY.HTTPS : PREVIEW_SECURITY.DEFAULT,
+  rootUrl = "",
 } = {}) {
   const slotNonce = crypto.randomBytes(12).toString("hex");
   const env = {
     __slotNonce: slotNonce,
     __trustedSlots: [],
+    slugger: new GithubSlugger(),
+    headingIds: new Set(),
+    docId: "preview:footnote",
   };
 
   const rawHtml = md.render(source, env);
   const { clean, remoteImages, blockedRemoteImages } = sanitizeRenderedHtml(rawHtml, {
     slotNonce,
     securityLevel,
+    rootUrl: /^\/s\/[0-9a-f]+$/.test(rootUrl) ? rootUrl : "",
   });
 
   const slotRe = new RegExp(

@@ -4,6 +4,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import lockfile from "proper-lockfile";
 import { DAEMON_PROTOCOL_VERSION, getStateFilePath, startServer } from "../src/server.mjs";
 import { createTrustStore } from "../src/trust.mjs";
 import { installKateTools, isEphemeralNpxPath, uninstallKateTools } from "../src/kate.mjs";
@@ -76,7 +77,11 @@ function readState() {
   const stateFile = getStateFilePath();
   try {
     if (!fs.existsSync(stateFile)) return null;
-    return JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    if (!Number.isInteger(state?.pid) || state.pid <= 0 ||
+        !Number.isInteger(state.port) || state.port <= 0 || state.port > 65535 ||
+        typeof state.token !== "string" || !state.token) return null;
+    return state;
   } catch {
     return null;
   }
@@ -101,27 +106,56 @@ function isCompatibleDaemon(health) {
   return health?.version === pkg.version && health.protocolVersion === DAEMON_PROTOCOL_VERSION;
 }
 
+async function withDaemonLock(action) {
+  const stateFile = getStateFilePath();
+  fs.mkdirSync(path.dirname(stateFile), { recursive: true, mode: 0o700 });
+  const release = await lockfile.lock(stateFile, {
+    realpath: false,
+    retries: { retries: 45, minTimeout: 80, maxTimeout: 300, randomize: true },
+  });
+  try {
+    return await action();
+  } finally {
+    await release();
+  }
+}
+
+async function requestDaemonStop(state, health) {
+  const options = {
+    method: "POST",
+    headers: { "X-Preview-Token": state.token },
+    signal: AbortSignal.timeout(1500),
+    redirect: "error",
+  };
+  const base = `http://127.0.0.1:${state.port}`;
+  try {
+    if (health.protocolVersion >= 4) {
+      const response = await fetch(`${base}/api/stop`, options);
+      if (response.status !== 202) return false;
+    } else {
+      // Legacy daemons announce their PID but have no stop endpoint. Verify the
+      // state token with a request that cannot open a document before signaling.
+      const response = await fetch(`${base}/api/open`, { ...options, body: "{}" });
+      if (response.status !== 400 || (await response.json())?.error !== "Missing file path") return false;
+      process.kill(state.pid, "SIGTERM");
+    }
+  } catch {
+    return false;
+  }
+
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    if (!(await fetchHealth(state))) return true;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+  }
+  return false;
+}
+
 async function ensureServer() {
   const existing = readState();
   const health = await fetchHealth(existing);
-  if (health) {
-    if (isCompatibleDaemon(health)) {
-      return existing;
-    }
-    // Restart an older package or an incompatible daemon protocol.
-    if (existing?.pid) {
-      try {
-        process.kill(existing.pid, "SIGTERM");
-      } catch {
-        // already stopped
-      }
-      const stopDeadline = Date.now() + 2000;
-      while (Date.now() < stopDeadline) {
-        await new Promise((r) => setTimeout(r, 60));
-        if (!(await fetchHealth(existing))) break;
-      }
-    }
-  }
+  if (isCompatibleDaemon(health)) return existing;
+  if (health) await requestDaemonStop(existing, health);
 
   const child = spawn(process.execPath, [SERVER_SCRIPT], {
     detached: true,
@@ -129,16 +163,23 @@ async function ensureServer() {
     windowsHide: true,
     env: process.env,
   });
+  let launchError;
+  child.on("error", (err) => { launchError = err; });
   child.unref();
 
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 80));
+    if (launchError) throw launchError;
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error("Preview server exited before it was ready");
+    }
     const state = readState();
-    if (isCompatibleDaemon(await fetchHealth(state))) {
+    if (state?.pid === child.pid && isCompatibleDaemon(await fetchHealth(state))) {
       return state;
     }
   }
+  child.kill();
   throw new Error("Timed out waiting for preview server to start");
 }
 
@@ -295,17 +336,16 @@ async function main() {
   }
 
   if (stopDaemon) {
-    const state = readState();
-    if (state?.pid) {
-      try {
-        process.kill(state.pid, "SIGTERM");
-        console.log(out.ok(`Stopped kate-md-preview ${out.dim(`(pid ${state.pid})`)}`));
-      } catch {
-        console.log(out.idle(out.dim("kate-md-preview daemon was not running.")));
+    await withDaemonLock(async () => {
+      const state = readState();
+      const health = await fetchHealth(state);
+      if (!health) {
+        console.log(out.idle(out.dim("kate-md-preview daemon is not running.")));
+        return;
       }
-    } else {
-      console.log(out.idle(out.dim("kate-md-preview daemon is not running.")));
-    }
+      if (!(await requestDaemonStop(state, health))) throw new Error("Could not stop the preview daemon");
+      console.log(out.ok(`Stopped kate-md-preview ${out.dim(`(pid ${state.pid})`)}`));
+    });
     return;
   }
 
@@ -358,26 +398,30 @@ async function main() {
     return;
   }
 
-  const state = await ensureServer();
-  const resp = await fetch(`http://127.0.0.1:${state.port}/api/open`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Preview-Token": state.token,
-    },
-    body: JSON.stringify({
-      file: absFile,
-      ...(trustFolder && !offlineMode ? { trust: true } : {}),
-      ...(offlineMode ? { offline: true } : {}),
-    }),
+  const { url, appUrl } = await withDaemonLock(async () => {
+    const state = await ensureServer();
+    const resp = await fetch(`http://127.0.0.1:${state.port}/api/open`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Preview-Token": state.token,
+      },
+      body: JSON.stringify({
+        file: absFile,
+        ...(trustFolder && !offlineMode ? { trust: true } : {}),
+        ...(offlineMode ? { offline: true } : {}),
+      }),
+      signal: AbortSignal.timeout(3000),
+      redirect: "error",
+    });
+
+    if (!resp.ok) {
+      const errText = await resp.text();
+      throw new Error(`Failed to open preview: ${resp.status} ${errText}`);
+    }
+
+    return resp.json();
   });
-
-  if (!resp.ok) {
-    const errText = await resp.text();
-    throw new Error(`Failed to open preview: ${resp.status} ${errText}`);
-  }
-
-  const { url, appUrl } = await resp.json();
   printPreviewUrl(url);
 
   if (!noOpen) {

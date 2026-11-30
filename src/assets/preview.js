@@ -8,6 +8,7 @@
   const csrfToken = csrfMeta ? csrfMeta.getAttribute("content") || "" : "";
 
   const securityLevel = body.dataset.securityLevel;
+  let shownHash = body.dataset.contentHash;
   let remoteImages = Number(body.dataset.remoteImages || "0") || 0;
   let blockedRemoteImages = Number(body.dataset.blockedRemoteImages || "0") || 0;
   const offlineForced = body.dataset.offlineForced === "true";
@@ -439,6 +440,9 @@
   if (eventsUrl && fragmentUrl) {
     const es = new EventSource(eventsUrl);
     let expired = false;
+    let refreshing = false;
+    let refreshQueued = false;
+    let retryTimer;
 
     es.addEventListener("open", () => {
       dot.classList.remove("disconnected");
@@ -453,6 +457,7 @@
 
     es.addEventListener("session-expired", () => {
       expired = true;
+      clearTimeout(retryTimer);
       es.close();
       dot.classList.add("disconnected");
       dot.title = "Preview expired";
@@ -463,19 +468,27 @@
       }
     });
 
-    es.addEventListener("update", async () => {
+    async function refreshPreview() {
       if (expired) return;
-      const scrollY = window.scrollY;
-      const openDetails = Array.from(article.querySelectorAll("details")).map((d) => d.open);
+      clearTimeout(retryTimer);
+      if (refreshing) {
+        refreshQueued = true;
+        return;
+      }
+      refreshing = true;
       try {
         const resp = await fetch(fragmentUrl, { cache: "no-store" });
-        if (!resp.ok) return;
+        if (!resp.ok) throw new Error("Preview fragment is unavailable");
         const data = await resp.json();
         if (expired) return;
         if (data.securityLevel !== securityLevel) {
           window.location.reload();
           return;
         }
+        if (data.hash === shownHash) return;
+        const scrollY = window.scrollY;
+        const openDetails = Array.from(article.querySelectorAll("details")).map((d) => d.open);
+        shownHash = data.hash;
         article.innerHTML = data.html;
         if (data.title) document.title = data.title + " — Markdown Preview";
         if (typeof data.remoteImages === "number") {
@@ -491,8 +504,20 @@
         rebuildOutline();
         window.scrollTo({ top: scrollY, behavior: "instant" });
       } catch {
-        // ignore transient fetch errors
+        if (!expired) retryTimer = setTimeout(refreshPreview, 1000);
+      } finally {
+        refreshing = false;
+        if (refreshQueued) {
+          refreshQueued = false;
+          refreshPreview();
+        }
       }
+    }
+
+    es.addEventListener("ready", (event) => {
+      const { hash, securityLevel: currentLevel } = JSON.parse(event.data);
+      if (hash !== shownHash || currentLevel !== securityLevel) return refreshPreview();
     });
+    es.addEventListener("update", refreshPreview);
   }
 })();

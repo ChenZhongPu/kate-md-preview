@@ -9,17 +9,19 @@ import { renderMarkdown } from "./renderer.mjs";
 import { getCacheRoot } from "./browser.mjs";
 import { canonicalizePath, createTrustStore, getPathIdentity, writeFileAtomic0600 } from "./trust.mjs";
 import { isPreviewSecurityLevel, LOOPBACK_IMAGE_HOSTS, PREVIEW_SECURITY } from "./preview-security.mjs";
+import { getUserDropDirectories } from "./user-directories.mjs";
 
 const require = createRequire(import.meta.url);
 const pkg = require("../package.json");
 const ASSETS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "assets");
 
 // Bump when a daemon from the same package version must no longer serve this CLI.
-export const DAEMON_PROTOCOL_VERSION = 3;
+export const DAEMON_PROTOCOL_VERSION = 4;
 
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const MAX_OPEN_BODY_BYTES = 64 * 1024;
 const MAX_TRUST_BODY_BYTES = 4 * 1024;
+const FILE_CHECK_MS = 2000;
 const SESSION_EXPIRED_MESSAGE = "The preview file or folder changed. Reopen the Markdown file to start a new preview.";
 const SESSION_EXPIRED_EVENT = "event: session-expired\ndata: {}\n\n";
 
@@ -92,6 +94,8 @@ function isSensitiveRelPath(relPath) {
 export function getDefaultRestrictedDirs({
   homeDir = os.homedir(),
   tmpDir = os.tmpdir(),
+  platform = process.platform,
+  env = process.env,
 } = {}) {
   const dirs = new Set();
   const candidates = [
@@ -102,6 +106,7 @@ export function getDefaultRestrictedDirs({
     path.join(homeDir, "Downloads"),
     path.join(homeDir, "Desktop"),
     path.join(homeDir, "Public"),
+    ...getUserDropDirectories({ platform, env, homeDir }),
   ];
   for (const candidate of candidates) {
     if (candidate) dirs.add(canonicalizePath(candidate));
@@ -303,6 +308,7 @@ function buildPageHtml({
   sessionId,
   encodedRelPath,
   renderedHtml,
+  hash,
   port,
   pid,
   csrfToken,
@@ -1009,6 +1015,7 @@ function buildPageHtml({
   data-fragment-url="${escapeHtml(fragmentUrl)}"
   data-events-url="${escapeHtml(eventsUrl)}"
   data-session-id="${escapeHtml(sessionId)}"
+  data-content-hash="${hash}"
   data-trusted="${securityLevel !== PREVIEW_SECURITY.DEFAULT}"
   data-security-level="${securityLevel}"
   data-remote-images="${remoteImages}"
@@ -1210,7 +1217,7 @@ export function startServer({
     return { id, relPath, session: sessionsById.get(id) };
   }
 
-  function resolveSessionPath(sessionId, encodedRelPath) {
+  function resolveSessionPath(sessionId, encodedRelPath, { allowMissing = false } = {}) {
     const session = sessionsById.get(sessionId);
     if (!session) return null;
     if (!isSessionCurrent(session)) return { blocked: true, reason: "scope-changed" };
@@ -1239,7 +1246,7 @@ export function startServer({
       realTarget = fs.realpathSync(resolved);
       stat = fs.lstatSync(realTarget);
     } catch {
-      return null;
+      return allowMissing ? { absPath: resolved, session, missing: true } : null;
     }
     const realRel = relativeToSessionRoot(realTarget, session);
     if (realRel === null) {
@@ -1295,10 +1302,13 @@ export function startServer({
     }
   }
 
-  function readAndRenderFile(absPath, session) {
+  function readAndRenderFile(absPath, session, sessionId) {
     const source = readSessionFile(absPath, session);
     const securityLevel = getSessionSecurityLevel(session);
-    const { html, title, remoteImages, blockedRemoteImages } = renderMarkdown(source, { securityLevel });
+    const { html, title, remoteImages, blockedRemoteImages } = renderMarkdown(source, {
+      securityLevel,
+      rootUrl: `/s/${sessionId}`,
+    });
     return {
       html,
       title: title || path.basename(absPath),
@@ -1333,56 +1343,52 @@ export function startServer({
     return true;
   }
 
-  function subscribeFileWatch(sessionId, { absPath, session }, res) {
-    const key = `${sessionId}\0${absPath}`;
+  function subscribeFileWatch(sessionId, fileParam, resolved, res) {
+    const key = `${sessionId}\0${fileParam}`;
     let entry = watchers.get(key);
     if (!entry) {
-      const dir = path.dirname(absPath);
-      const targetName = path.basename(absPath);
-      let lastHash = "";
-      try {
-        lastHash = contentHash(readSessionFile(absPath, session));
-      } catch {
-        // ignore
-      }
-
       const state = {
         watcher: null,
         clients: new Set(),
         timer: null,
-        lastHash,
+        poll: null,
+        lastHash: null,
       };
 
-      try {
-        state.watcher = fs.watch(dir, { persistent: false }, (_eventType, filename) => {
-          if (filename && filename !== targetName && !filename.startsWith(targetName)) {
-            return;
+      function checkContent() {
+        let hash = null;
+        try {
+          const current = resolveSessionPath(sessionId, fileParam);
+          if (current?.stat?.isFile() && isMarkdownFile(current.absPath)) {
+            hash = contentHash(readSessionFile(current.absPath, current.session));
           }
-          clearTimeout(state.timer);
-          state.timer = setTimeout(() => {
-            try {
-              const text = readSessionFile(absPath, session);
-              const hash = contentHash(text);
-              if (hash === state.lastHash) return;
-              state.lastHash = hash;
-              const payload = `event: update\ndata: ${JSON.stringify({ hash, ts: Date.now() })}\n\n`;
-              for (const client of state.clients) {
-                try {
-                  client.write(payload);
-                } catch {
-                  // ignore
-                }
-              }
-            } catch {
-              // ignore transient write states
-            }
-          }, 70);
-        });
-        state.watcher.on("error", () => state.watcher.close());
-      } catch {
-        // ignore watcher failure
+        } catch {
+          // An editor may temporarily remove or replace the file while saving.
+        }
+        if (hash === state.lastHash) return;
+        state.lastHash = hash;
+        if (hash) {
+          const update = `event: update\ndata: ${JSON.stringify({ hash })}\n\n`;
+          for (const client of state.clients) {
+            if (!client.writableEnded && !client.destroyed) client.write(update);
+          }
+        }
       }
 
+      if (!resolved.missing) {
+        try {
+          state.watcher = fs.watch(path.dirname(resolved.absPath), { persistent: false }, () => {
+            clearTimeout(state.timer);
+            state.timer = setTimeout(checkContent, 70);
+          });
+          state.watcher.on("error", () => state.watcher.close());
+        } catch {
+          // Periodic checks cover mounts that cannot emit reliable notifications.
+        }
+      }
+      checkContent();
+      state.poll = setInterval(checkContent, FILE_CHECK_MS);
+      state.poll.unref();
       watchers.set(key, state);
       entry = state;
     }
@@ -1390,11 +1396,12 @@ export function startServer({
     entry.clients.add(res);
     totalClients++;
 
-    return () => {
+    function unsubscribe() {
       entry.clients.delete(res);
       totalClients = Math.max(0, totalClients - 1);
       if (entry.clients.size === 0) {
         clearTimeout(entry.timer);
+        clearInterval(entry.poll);
         try {
           entry.watcher?.close();
         } catch {
@@ -1402,7 +1409,8 @@ export function startServer({
         }
         watchers.delete(key);
       }
-    };
+    }
+    return { hash: entry.lastHash, unsubscribe };
   }
 
   const server = http.createServer(async (req, res) => {
@@ -1429,6 +1437,16 @@ export function startServer({
           sessions: sessionsById.size,
         })
       );
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/stop" && writeState) {
+      if (!timingSafeEqualStr(req.headers["x-preview-token"], token)) {
+        res.writeHead(403, BASE_SECURITY_HEADERS).end();
+        return;
+      }
+      res.writeHead(202, { ...BASE_SECURITY_HEADERS, Connection: "close" });
+      res.end(shutdown);
       return;
     }
 
@@ -1607,9 +1625,10 @@ export function startServer({
         return;
       }
       try {
-        const { html, title, securityLevel, remoteImages, blockedRemoteImages } = readAndRenderFile(
+        const { html, title, hash, securityLevel, remoteImages, blockedRemoteImages } = readAndRenderFile(
           resolved.absPath,
-          resolved.session
+          resolved.session,
+          sessionId
         );
         res.writeHead(200, {
           ...BASE_SECURITY_HEADERS,
@@ -1617,7 +1636,7 @@ export function startServer({
           "Cache-Control": "no-store",
         });
         res.end(JSON.stringify({
-          html, title, securityLevel, trusted: securityLevel !== PREVIEW_SECURITY.DEFAULT,
+          html, title, hash, securityLevel, trusted: securityLevel !== PREVIEW_SECURITY.DEFAULT,
           remoteImages, blockedRemoteImages,
         }));
       } catch (err) {
@@ -1635,14 +1654,14 @@ export function startServer({
       }
       const sessionId = url.searchParams.get("session") || "";
       const fileParam = url.searchParams.get("file") || "";
-      const resolved = resolveSessionPath(sessionId, fileParam);
+      const resolved = resolveSessionPath(sessionId, fileParam, { allowMissing: true });
       if (!resolved) {
         res.writeHead(404, BASE_SECURITY_HEADERS);
         res.end();
         return;
       }
       const expired = resolved.reason === "scope-changed";
-      if (!expired && (resolved.blocked || !isMarkdownFile(resolved.absPath))) {
+      if (!expired && (resolved.blocked || !isMarkdownFile(resolved.absPath) || resolved.stat?.isDirectory())) {
         res.writeHead(403, BASE_SECURITY_HEADERS);
         res.end();
         return;
@@ -1660,9 +1679,9 @@ export function startServer({
       }
       res.write(": connected\n\n");
 
-      const unsubscribe = subscribeFileWatch(sessionId, resolved, res);
-      const pageLevel = url.searchParams.get("level");
-      let securityLevel = isPreviewSecurityLevel(pageLevel) ? pageLevel : getSessionSecurityLevel(resolved.session);
+      const { hash, unsubscribe } = subscribeFileWatch(sessionId, fileParam, resolved, res);
+      let securityLevel = getSessionSecurityLevel(resolved.session);
+      res.write(`event: ready\ndata: ${JSON.stringify({ hash, securityLevel })}\n\n`);
       let lastPing = Date.now();
       const syncSession = () => {
         if (!isSessionCurrent(resolved.session)) {
@@ -1716,9 +1735,13 @@ export function startServer({
       let targetEncodedRel = encodedRelPath;
 
       if (resolved.stat.isDirectory()) {
-        const readmeRel = encodedRelPath.replace(/\/?$/, "/README.md");
+        const readmeRel = encodedRelPath ? `${encodedRelPath.replace(/\/$/, "")}/README.md` : "README.md";
         const readmeResolved = resolveSessionPath(sessionId, readmeRel);
         if (readmeResolved && !readmeResolved.blocked && readmeResolved.stat.isFile()) {
+          if (!url.pathname.endsWith("/")) {
+            res.writeHead(302, { ...BASE_SECURITY_HEADERS, Location: `${url.pathname}/${url.search}` }).end();
+            return;
+          }
           targetAbs = readmeResolved.absPath;
           targetRel = readmeResolved.relPath;
           targetEncodedRel = readmeRel;
@@ -1731,9 +1754,10 @@ export function startServer({
 
       if (isMarkdownFile(targetAbs)) {
         try {
-          const { html, title, securityLevel, remoteImages, blockedRemoteImages } = readAndRenderFile(
+          const { html, title, hash, securityLevel, remoteImages, blockedRemoteImages } = readAndRenderFile(
             targetAbs,
-            resolved.session
+            resolved.session,
+            sessionId
           );
           const addr = server.address();
           const page = buildPageHtml({
@@ -1742,6 +1766,7 @@ export function startServer({
             sessionId,
             encodedRelPath: targetEncodedRel,
             renderedHtml: html,
+            hash,
             port: addr?.port ?? "",
             pid: process.pid,
             csrfToken,
@@ -1815,6 +1840,7 @@ export function startServer({
     if (idleTimer) clearInterval(idleTimer);
     for (const entry of watchers.values()) {
       clearTimeout(entry.timer);
+      clearInterval(entry.poll);
       try {
         entry.watcher?.close();
       } catch {

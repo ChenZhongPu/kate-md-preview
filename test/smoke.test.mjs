@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { runInNewContext } from "node:vm";
 import { renderMarkdown } from "../src/renderer.mjs";
-import { DAEMON_PROTOCOL_VERSION, getStateFilePath, startServer } from "../src/server.mjs";
+import { DAEMON_PROTOCOL_VERSION, getDefaultRestrictedDirs, getStateFilePath, startServer } from "../src/server.mjs";
 import { createTrustStore } from "../src/trust.mjs";
 import { PREVIEW_SECURITY } from "../src/preview-security.mjs";
 import { installKateTools, uninstallKateTools } from "../src/kate.mjs";
@@ -36,6 +36,22 @@ import { createFormatter, supportsColor, supportsUnicode } from "../src/terminal
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = path.resolve(__dirname, "../bin/cli.mjs");
 const execFileAsync = promisify(execFile);
+
+test("GitHub-style headings stay unique and footnotes link back to references", () => {
+  const source = [
+    "# API", "# API-1", "# API", "# 中文  标题", "A fact[^note] and a repeated reference[^note].",
+    "[^note]: A **source**.",
+  ].join("\n\n");
+  const { html } = renderMarkdown(source);
+  assert.deepEqual(
+    [...html.matchAll(/<h1 id="([^"]+)"/g)].map(([, id]) => id),
+    ["api", "api-1", "api-2", "中文--标题"],
+  );
+  assert.match(html, /href="#fn-preview:footnote-1"/);
+  assert.match(html, /id="fn-preview:footnote-1"[^>]*><p>A <strong>source<\/strong>/);
+  assert.match(html, /href="#fnref-preview:footnote-1:1"/);
+  assert.match(html, /id="fnref-preview:footnote-1:1"/);
+});
 
 test("renderer supports GitHub HTML centering, alerts, details, math, and pele Mermaid", () => {
   const md = [
@@ -187,7 +203,10 @@ test("HTTP server serves rendered markdown, assets, fragments, and blocks path t
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kate-md-test-doc-"));
   const mdFile = path.join(tmpDir, "README.md");
   const siblingFile = path.join(tmpDir, "OTHER.md");
-  fs.writeFileSync(mdFile, "# Hello\n\nSee [Other](OTHER.md).\n");
+  const nestedDir = path.join(tmpDir, "guides");
+  fs.mkdirSync(nestedDir);
+  fs.writeFileSync(path.join(nestedDir, "README.md"), "# Guide\n\n[Home](/)\n");
+  fs.writeFileSync(mdFile, "# Hello\n\nSee [Other](/OTHER.md#other).\n\n[Guide](/guides)\n");
   fs.writeFileSync(siblingFile, "# Other\n");
 
   const instance = await startServer({ port: 0, writeState: false, idleTimeoutMs: 0 });
@@ -217,9 +236,17 @@ test("HTTP server serves rendered markdown, assets, fragments, and blocks path t
     assert.match(pageHtml, /id="zoom-reset"[^>]*>100%<\/button>/);
     assert.match(pageHtml, /id="zoom-in"/);
 
-    const siblingResp = await fetch(`${origin}${path.posix.dirname(parsed.pathname)}/OTHER.md`);
+    const sessionRoot = path.posix.dirname(parsed.pathname);
+    const siblingHref = pageHtml.match(/href="([^"]+)"[^>]*>Other<\/a>/)?.[1];
+    assert.equal(siblingHref, `${sessionRoot}/OTHER.md#other`);
+    const siblingResp = await fetch(new URL(siblingHref, url));
     assert.equal(siblingResp.status, 200);
     assert.match(await siblingResp.text(), /<h1 id="other">Other<\/h1>/);
+    const guide = await fetch(`${origin}${sessionRoot}/guides`);
+    assert.equal(guide.url, `${origin}${sessionRoot}/guides/`);
+    const homeHref = (await guide.text()).match(/href="([^"]+)"[^>]*>Home<\/a>/)?.[1];
+    assert.equal(homeHref, `${sessionRoot}/`);
+    assert.equal((await fetch(new URL(homeHref, url))).status, 200);
 
     const cssResp = await fetch(`${origin}/assets/github-markdown-light.css`);
     assert.equal(cssResp.status, 200);
@@ -279,7 +306,66 @@ test("HTTP server serves rendered markdown, assets, fragments, and blocks path t
   }
 });
 
-test("CLI starts and stops an isolated daemon from an install path with spaces", () => {
+test("live reload reconciles saves made before connection and when notifications are unavailable", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kate-md-reload-"));
+  const mdFile = path.join(tmpDir, "README.md");
+  fs.writeFileSync(mdFile, "# Initial\n");
+  t.mock.method(fs, "watch", () => { throw new Error("watch unavailable"); });
+  const instance = await startServer({ writeState: false, idleTimeoutMs: 0 });
+  t.after(async () => {
+    instance.server.closeAllConnections();
+    await new Promise((resolve) => instance.server.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+  const url = new URL(instance.openFile(mdFile));
+  const [, , session, file] = url.pathname.split("/");
+  const query = new URLSearchParams({ session, file });
+  const html = await (await fetch(url)).text();
+  const initialHash = html.match(/data-content-hash="([0-9a-f]+)"/)?.[1];
+  assert.ok(initialHash);
+  fs.writeFileSync(mdFile, "# Saved before connecting\n");
+
+  const events = await fetch(new URL(`/api/events?${query}`, url), { signal: AbortSignal.timeout(7000) });
+  const reader = events.body.getReader();
+  let buffer = "";
+  const decoder = new TextDecoder();
+  async function nextEvent() {
+    for (;;) {
+      const end = buffer.indexOf("\n\n");
+      if (end !== -1) {
+        const message = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        const event = /^event: (.+)\ndata: (.+)$/.exec(message);
+        if (event) return { name: event[1], ...JSON.parse(event[2]) };
+      } else {
+        const { done, value } = await reader.read();
+        assert.equal(done, false);
+        buffer += decoder.decode(value, { stream: true });
+      }
+    }
+  }
+  try {
+    const ready = await nextEvent();
+    assert.equal(ready.name, "ready");
+    assert.notEqual(ready.hash, initialHash);
+    const first = await (await fetch(new URL(`/api/fragment?${query}`, url))).json();
+    assert.equal(first.hash, ready.hash);
+    assert.equal(first.title, "Saved before connecting");
+
+    const replacement = path.join(tmpDir, "draft.md");
+    fs.writeFileSync(replacement, "# Atomically saved\n");
+    fs.renameSync(replacement, mdFile);
+    const update = await nextEvent();
+    assert.equal(update.name, "update");
+    const latest = await (await fetch(new URL(`/api/fragment?${query}`, url))).json();
+    assert.equal(latest.hash, update.hash);
+    assert.equal(latest.title, "Atomically saved");
+  } finally {
+    await reader.cancel();
+  }
+});
+
+test("concurrent CLI opens share a daemon and stop authenticates from an install path with spaces", async () => {
   const tmpRuntime = fs.mkdtempSync(path.join(os.tmpdir(), "kate-md-test-run-"));
   const tmpDocDir = fs.mkdtempSync(path.join(os.tmpdir(), "kate-md-test-cli-"));
   const mdFile = path.join(tmpDocDir, "sample.md");
@@ -295,11 +381,15 @@ test("CLI starts and stops an isolated daemon from an install path with spaces",
     fs.symlinkSync(path.join(packageRoot, "node_modules"), path.join(installDir, "node_modules"), "junction");
     const cliPath = path.join(installDir, "bin", "cli.mjs");
 
-    const urlOut = execFileSync(process.execPath, [cliPath, "--no-open", mdFile], {
-      env,
-      encoding: "utf8",
-    }).trim();
+    const opens = await Promise.all(Array.from({ length: 5 }, () =>
+      execFileAsync(process.execPath, [cliPath, "--no-open", mdFile], { env, timeout: 15_000 })
+    ));
+    const urlOut = opens[0].stdout.trim();
     assert.match(urlOut, /^http:\/\/127\.0\.0\.1:\d+\/s\/[0-9a-f]+\/sample\.md$/);
+    assert.equal(new Set(opens.map(({ stdout }) => stdout.trim())).size, 1);
+    const stopUrl = new URL("/api/stop", urlOut);
+    const unauthorized = await fetch(stopUrl, { method: "POST" });
+    assert.equal(unauthorized.status, 403);
 
     const statusOut = execFileSync(process.execPath, [cliPath, "--status"], {
       env,
@@ -307,11 +397,9 @@ test("CLI starts and stops an isolated daemon from an install path with spaces",
     });
     assert.match(statusOut, /Running \(pid=\d+/);
 
-    const stopOut = execFileSync(process.execPath, [cliPath, "--stop"], {
-      env,
-      encoding: "utf8",
-    });
-    assert.match(stopOut, /Stopped kate-md-preview/);
+    const stop = await execFileAsync(process.execPath, [cliPath, "--stop"], { env, timeout: 5000 });
+    assert.match(stop.stdout, /Stopped kate-md-preview/);
+    assert.equal(fs.existsSync(getStateFilePath({ env })), false);
   } finally {
     fs.rmSync(tmpRuntime, { recursive: true, force: true });
     fs.rmSync(tmpDocDir, { recursive: true, force: true });
@@ -330,10 +418,16 @@ test("CLI replaces a same-version daemon without a compatible protocol before op
     import http from "node:http";
     import fs from "node:fs";
     const [stateFile, version, openLog] = process.argv.slice(1);
-    const server = http.createServer((req, res) => {
+    const server = http.createServer(async (req, res) => {
       if (req.url === "/health") {
         res.end(JSON.stringify({ ok: true, version, pid: process.pid }));
       } else {
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        if (req.url === "/api/open" && req.headers["x-preview-token"] === "old-token" && body === "{}") {
+          res.writeHead(400).end(JSON.stringify({ error: "Missing file path" }));
+          return;
+        }
         fs.writeFileSync(openLog, req.url);
         res.writeHead(400).end();
       }
@@ -1657,6 +1751,27 @@ test("restricted folders match alternate path casing on a case-insensitive volum
   await other.text();
 });
 
+test("Linux desktop and download locations follow XDG user directories", (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kate-md-xdg-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const config = path.join(tmpDir, "config");
+  const home = path.join(tmpDir, "home");
+  const desktop = path.join(tmpDir, "桌面");
+  const downloads = path.join(home, "下载");
+  fs.mkdirSync(config);
+  fs.mkdirSync(desktop);
+  fs.mkdirSync(downloads, { recursive: true });
+  fs.writeFileSync(path.join(config, "user-dirs.dirs"), [
+    'XDG_DOWNLOAD_DIR="$HOME/下载"',
+    `XDG_DESKTOP_DIR="${desktop.replaceAll("\\", "\\\\")}"`,
+    'XDG_DOCUMENTS_DIR="$HOME/Documents"',
+  ].join("\n"));
+  const restricted = getDefaultRestrictedDirs({ platform: "linux", env: { XDG_CONFIG_HOME: config }, homeDir: home });
+  assert.ok(restricted.has(fs.realpathSync(downloads)));
+  assert.ok(restricted.has(fs.realpathSync(desktop)));
+  assert.equal(restricted.has(path.join(home, "Documents")), false);
+});
+
 test("preview sessions and trust records stay bound to the original filesystem objects", async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kate-md-identity-"));
   const root = path.join(tmpDir, "repo");
@@ -1917,6 +2032,8 @@ test("security: preview menu saves presets and the page reports expired sessions
     runInNewContext(previewSrc, {
       document,
       window,
+      clearTimeout,
+      setTimeout,
       EventSource: class {
         addEventListener(type, listener) { events.set(type, listener); }
         close() { streamClosed = true; }
