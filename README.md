@@ -4,8 +4,6 @@
 
 A lightweight, **editor-agnostic** local GitHub-style Markdown live previewer (`md-preview` / `kate-md-preview`)—works as a **standalone CLI / app window**, integrates directly into your **OS right-click ("Open With") menu**, and includes optional **KDE Kate** bindings.
 
-**Secure by default.** Preview untrusted Markdown without executing embedded scripts or exposing unauthorized local files.
-
 Originally built as a non-invasive upgrade for KDE Kate's Markdown preview, the core server and CLI are completely independent of any editor.
 
 ## Read coding agent documents as they change
@@ -24,7 +22,7 @@ Keep reading while the agent edits the file. The preview refreshes as the agent 
 
 ## Features
 
-- **Secure by default** — Sanitizes raw HTML, enforces a strict Content Security Policy, and blocks remote images by default. The shield in the preview opens three security presets for documents with network images, including an option for local HTTP development servers.
+- **Secure by default** — Sanitizes raw HTML, enforces a strict Content Security Policy, and restricts local file access to the preview scope. Remote images are blocked by default. The shield in the preview opens three security presets for documents with network images, including an option for local HTTP development servers.
 - **GitHub-accurate rendering**: Uses `markdown-it` + `github-markdown-css` + `highlight.js` with sanitized support for common HTML layouts (`<div align="center">`, `<details>/<summary>`), remote HTTPS badges when enabled, task lists, tables, footnotes, and GitHub-compatible heading anchors.
 - **GitHub Alerts**: Supports `> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, and `> [!CAUTION]`.
 - **Mermaid diagrams via [`pele`](https://github.com/obsidianmd/pele)**: Renders ` ```mermaid ` blocks server-side to crisp, themeable SVG with graceful error fallback while editing.
