@@ -39,14 +39,55 @@ Keep reading while the agent edits the file. The preview refreshes as the agent 
 
 ## Requirements
 
-- Node.js `>= 20`
+- **Standalone installer (`install.sh` / `install.ps1`)**: No pre-installed Node.js required (automatically reuses Node.js `>= 20` if present, or downloads an isolated user-level Node.js LTS runtime).
+- **npm / source install**: Node.js `>= 20`.
 
 > [!NOTE]
 > `kate-md-preview` has been tested on Linux (KDE Plasma) and macOS. Windows testing is limited. If you encounter platform-specific issues, please report them via [GitHub Issues](https://github.com/ChenZhongPu/kate-md-preview/issues).
 
 ## Installation
 
-### From npm (recommended)
+### Standalone installer (recommended)
+
+**macOS and Linux:**
+
+```bash
+curl -LsSf https://raw.githubusercontent.com/ChenZhongPu/kate-md-preview/main/install.sh | sh
+```
+
+**Windows (PowerShell):**
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/ChenZhongPu/kate-md-preview/main/install.ps1 | iex"
+```
+
+What the installer sets up (user-level only, no `sudo` or Administrator privileges required):
+
+- Reuses your existing Node.js (`>= 20`) if available, or downloads a SHA-256-verified portable Node.js LTS runtime into an isolated app directory (`~/.local/opt/kate-md-preview` on macOS/Linux, `%LOCALAPPDATA%\kate-md-preview\install` on Windows).
+- Installs `md-preview` and `kate-md-preview` (`~/.local/bin` on macOS/Linux, `%LOCALAPPDATA%\kate-md-preview\bin` on Windows).
+- Automatically runs `install-menu` to register **Right-click → Open With → Markdown Preview** in your OS file manager.
+- On Linux, if KDE Kate is detected, prints an optional hint to run `kate-md-preview install-kate` without modifying Kate automatically.
+
+<details>
+<summary>Installer options &amp; uninstall</summary>
+
+- Skip OS right-click menu registration: `sh -s -- --no-menu` (or `KATE_MD_PREVIEW_NO_MENU=1`).
+- Configure the right-click menu to open in a normal browser tab: `sh -s -- --browser` (or `KATE_MD_PREVIEW_BROWSER=1`).
+- Pin a specific version or Node.js mirror: `KATE_MD_PREVIEW_VERSION=1.5.1`, `NODEJS_ORG_MIRROR=https://...`.
+- **Uninstall (macOS / Linux)**:
+  ```bash
+  md-preview uninstall-menu
+  rm -rf ~/.local/opt/kate-md-preview ~/.local/bin/md-preview ~/.local/bin/kate-md-preview
+  ```
+- **Uninstall (Windows PowerShell)**:
+  ```powershell
+  md-preview uninstall-menu
+  Remove-Item -Recurse -Force "$env:LOCALAPPDATA\kate-md-preview"
+  ```
+
+</details>
+
+### From npm
 
 ```bash
 npm install -g kate-md-preview
@@ -59,6 +100,8 @@ npx kate-md-preview README.md
 ```
 
 ### Upgrading
+
+Re-run the standalone installer command above, or if installed via npm:
 
 ```bash
 npm update -g kate-md-preview
@@ -77,7 +120,7 @@ npm link   # optional: exposes md-preview and kate-md-preview on PATH
 
 ## OS right-click menu integration ("Open With")
 
-Register **Markdown Preview** in your system file manager's right-click menu for `.md` / `.markdown` files (user-level only, no `sudo` or administrator privileges required):
+The standalone installer runs `install-menu` automatically. If you installed via npm or source, you can register **Markdown Preview** in your system file manager's right-click menu for `.md` / `.markdown` files at any time (user-level only, no `sudo` or administrator privileges required):
 
 ```bash
 md-preview install-menu

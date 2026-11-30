@@ -2146,3 +2146,120 @@ test("security: preview menu saves presets and the page reports expired sessions
   assert.equal(expired.trustMenu.hidden, true);
   assert.equal(expired.trustBtn.disabled, true);
 });
+
+test("standalone installers (install.sh & install.ps1) run install-menu by default and only hint Kate on Linux", () => {
+  const packageRoot = path.resolve(__dirname, "..");
+  const shPath = path.join(packageRoot, "install.sh");
+  const ps1Path = path.join(packageRoot, "install.ps1");
+  const pkg = JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8"));
+
+  // Validate install.ps1 is pure ASCII (PowerShell 5.1 UTF-8 safety) and follows core behaviors
+  const ps1Text = fs.readFileSync(ps1Path, "utf8");
+  assert.doesNotMatch(ps1Text, /[^\x00-\x7f]/, "install.ps1 must remain pure ASCII for Windows PowerShell 5.1");
+  assert.match(ps1Text, /Get-FileHash\s+-LiteralPath\s+\$archivePath\s+-Algorithm\s+SHA256/);
+  assert.match(ps1Text, /"install-menu"/);
+  assert.match(ps1Text, /KATE_MD_PREVIEW_NO_MENU/);
+  assert.doesNotMatch(ps1Text, /install-kate/, "Windows installer must not run or prompt Kate integration");
+
+  if (process.platform === "win32") return;
+
+  // POSIX sh syntax check
+  execFileSync("sh", ["-n", shPath]);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "kate-md-test-installer-"));
+  const fakeHome = path.join(tmpRoot, "home");
+  const xdgConfig = path.join(tmpRoot, "config");
+  const xdgData = path.join(tmpRoot, "data");
+  const installDir = path.join(tmpRoot, "opt");
+  const binDir = path.join(tmpRoot, "bin");
+  const toolBinDir = path.join(tmpRoot, "tools");
+
+  try {
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.mkdirSync(xdgConfig, { recursive: true });
+    fs.mkdirSync(xdgData, { recursive: true });
+    fs.mkdirSync(toolBinDir, { recursive: true });
+
+    // Expose only required POSIX utilities so host /usr/bin/kate does not leak into detection tests
+    for (const cmd of ["sh", "uname", "sed", "awk", "dirname", "basename", "chmod", "mv", "rm", "mkdir", "cat", "cp", "ln", "env"]) {
+      for (const dir of ["/usr/bin", "/bin"]) {
+        const candidate = path.join(dir, cmd);
+        if (fs.existsSync(candidate)) {
+          fs.symlinkSync(candidate, path.join(toolBinDir, cmd));
+          break;
+        }
+      }
+    }
+    fs.symlinkSync(process.execPath, path.join(toolBinDir, "node"));
+
+    // Offline mock npm that installs the local repo cleanly into --prefix <app_dir>
+    const mockNpm = path.join(toolBinDir, "npm");
+    fs.writeFileSync(
+      mockNpm,
+      [
+        "#!/bin/sh",
+        "set -eu",
+        'prefix=""',
+        'while [ $# -gt 0 ]; do',
+        '  if [ "$1" = "--prefix" ]; then prefix="$2"; shift 2; else shift; fi',
+        "done",
+        'target="$prefix/node_modules/kate-md-preview"',
+        'rm -rf "$target"',
+        'mkdir -p "$target"',
+        `cp -R ${JSON.stringify(path.join(packageRoot, "bin"))} ${JSON.stringify(path.join(packageRoot, "src"))} ${JSON.stringify(path.join(packageRoot, "package.json"))} "$target/"`,
+        `ln -s ${JSON.stringify(path.join(packageRoot, "node_modules"))} "$target/node_modules"`,
+        "",
+      ].join("\n"),
+      { mode: 0o755 }
+    );
+
+    const baseEnv = {
+      HOME: fakeHome,
+      XDG_CONFIG_HOME: xdgConfig,
+      XDG_DATA_HOME: xdgData,
+      KATE_MD_PREVIEW_INSTALL_DIR: installDir,
+      KATE_MD_PREVIEW_BIN_DIR: binDir,
+      NPM: mockNpm,
+      NO_COLOR: "1",
+      PATH: toolBinDir,
+    };
+
+    // 1. Default run without Kate installed: installs CLI + runs install-menu, no Kate hint, no Kate tools
+    const out1 = execFileSync("sh", [shPath], { env: baseEnv, encoding: "utf8" });
+    assert.ok(fs.existsSync(path.join(binDir, "md-preview")));
+    assert.ok(fs.existsSync(path.join(binDir, "kate-md-preview")));
+    assert.equal(
+      execFileSync(path.join(binDir, "md-preview"), ["--version"], { env: baseEnv, encoding: "utf8" }).trim(),
+      pkg.version
+    );
+    assert.doesNotMatch(out1, /install-kate/);
+    assert.equal(fs.existsSync(path.join(xdgConfig, "kate", "externaltools")), false);
+    if (process.platform === "linux") {
+      assert.ok(fs.existsSync(path.join(xdgData, "applications", "kate-md-preview-open.desktop")));
+      assert.ok(fs.existsSync(path.join(xdgData, "kio", "servicemenus", "kate-md-preview.desktop")));
+    }
+
+    // 2. Re-run with Kate present on Linux: prints optional hint, still never auto-installs Kate tools
+    const fakeKate = path.join(toolBinDir, "kate");
+    fs.writeFileSync(fakeKate, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const out2 = execFileSync("sh", [shPath], { env: baseEnv, encoding: "utf8" });
+    if (process.platform === "linux") {
+      assert.match(out2, /KDE Kate detected/);
+      assert.match(out2, /kate-md-preview install-kate/);
+    } else {
+      assert.doesNotMatch(out2, /install-kate/);
+    }
+    assert.equal(fs.existsSync(path.join(xdgConfig, "kate", "externaltools")), false);
+
+    // 3. --no-menu skips OS right-click menu registration
+    const xdgDataNoMenu = path.join(tmpRoot, "data-nomenu");
+    fs.mkdirSync(xdgDataNoMenu, { recursive: true });
+    execFileSync("sh", [shPath, "--no-menu"], {
+      env: { ...baseEnv, XDG_DATA_HOME: xdgDataNoMenu },
+      encoding: "utf8",
+    });
+    assert.equal(fs.existsSync(path.join(xdgDataNoMenu, "applications", "kate-md-preview-open.desktop")), false);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
