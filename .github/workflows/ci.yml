@@ -258,13 +258,17 @@ jobs:
           $ErrorActionPreference = "Stop"
           $mdCmd = Join-Path $env:KATE_MD_PREVIEW_BIN_DIR "md-preview.cmd"
           $kateCmd = Join-Path $env:KATE_MD_PREVIEW_BIN_DIR "kate-md-preview.cmd"
+          function Assert-ShimVersion([string]$Shim, [string]$ExpectedVersion) {
+            $actualVersion = (& $Shim --version | Out-String).Trim()
+            $shimExit = $LASTEXITCODE
+            if ($shimExit -ne 0 -or $actualVersion -cne $ExpectedVersion) {
+              throw "$Shim exited with code $shimExit and reported '$actualVersion', expected '$ExpectedVersion'"
+            }
+          }
 
           # Upgrade in place and verify the same shims switch releases.
           foreach ($shim in @($mdCmd, $kateCmd)) {
-            $versionBefore = (& $shim --version | Select-Object -First 1).Trim()
-            if ($LASTEXITCODE -ne 0 -or $versionBefore -ne $env:UPGRADE_FROM_VERSION) {
-              throw "$shim before upgrade reported $versionBefore, expected $env:UPGRADE_FROM_VERSION"
-            }
+            Assert-ShimVersion $shim $env:UPGRADE_FROM_VERSION
           }
           Get-Content -Raw -LiteralPath .\install.ps1 | Invoke-Expression
 
@@ -288,17 +292,12 @@ jobs:
             throw "Expected $env:KATE_MD_PREVIEW_BIN_DIR in user PATH, got: $userPath"
           }
 
-          $verPs = (& $mdCmd --version | Select-Object -First 1).Trim()
-          if ($verPs -ne $env:EXPECTED_VER) {
-            throw "md-preview.cmd version mismatch (PowerShell): $verPs != $env:EXPECTED_VER"
-          }
-          $verCmd = (& cmd.exe /d /c "`"`"$mdCmd`" --version`"" | Select-Object -First 1).Trim()
-          if ($verCmd -ne $env:EXPECTED_VER) {
-            throw "md-preview.cmd version mismatch (cmd.exe): $verCmd != $env:EXPECTED_VER"
-          }
-          $verKate = (& $kateCmd --version | Select-Object -First 1).Trim()
-          if ($verKate -ne $env:EXPECTED_VER) {
-            throw "kate-md-preview.cmd version mismatch: $verKate != $env:EXPECTED_VER"
+          Assert-ShimVersion $mdCmd $env:EXPECTED_VER
+          Assert-ShimVersion $kateCmd $env:EXPECTED_VER
+          $verCmd = (& cmd.exe /d /c "`"`"$mdCmd`" --version`"" | Out-String).Trim()
+          $shimExit = $LASTEXITCODE
+          if ($shimExit -ne 0 -or $verCmd -cne $env:EXPECTED_VER) {
+            throw "md-preview.cmd via cmd.exe exited with code $shimExit and reported '$verCmd', expected '$env:EXPECTED_VER'"
           }
 
           # Verify live preview and daemon lifecycle end-to-end.

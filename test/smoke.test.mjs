@@ -2316,7 +2316,7 @@ test("Windows installer migrates owned shims, preserves upgrades, and uninstalls
     const bin = path.join(prefix, "node_modules", "kate-md-preview", "bin");
     fs.mkdirSync(bin, { recursive: true });
     const cli = process.env.KMP_TEST_BROKEN_CLI === "1"
-      ? "process.exit(1);"
+      ? 'console.log("broken-version"); process.exitCode = 1;'
       : 'if (process.argv.includes("--version")) console.log("fixture-version");';
     fs.writeFileSync(path.join(bin, "cli.mjs"), cli);
   `);
@@ -2350,16 +2350,30 @@ test("Windows installer migrates owned shims, preserves upgrades, and uninstalls
 
   const legacyCli = path.join(tmpDir, "relative install", "app", "node_modules", "kate-md-preview", "bin", "cli.mjs");
   const psQuote = (value) => `'${value.replaceAll("'", "''")}'`;
-  fs.writeFileSync(ps1, `& ${psQuote(process.execPath)} ${psQuote(legacyCli)} @args\r\nexit $LASTEXITCODE\r\n`);
+  const legacyPsShim = (target) => `& ${psQuote(process.execPath)} ${psQuote(target)} @args\r\nexit $LASTEXITCODE\r\n`;
+  const foreignShim = legacyPsShim(path.join(tmpDir, "other install", "app", "node_modules", "kate-md-preview", "bin", "cli.mjs"));
+  fs.writeFileSync(ps1, foreignShim);
+  const foreign = spawnSync(powershell, installerArgs, { cwd: tmpDir, env, encoding: "utf8" });
+  assert.notEqual(foreign.status, 0);
+  assert.match(foreign.stderr, /Refusing to replace an existing command/);
+  assert.equal(fs.readFileSync(ps1, "utf8"), foreignShim);
+
+  fs.mkdirSync(path.dirname(legacyCli), { recursive: true });
+  fs.writeFileSync(legacyCli, "");
+  const legacyAlias = legacyCli.replaceAll("\\", "/");
+  fs.writeFileSync(ps1, "\uFEFF" + legacyPsShim(legacyAlias));
+  const launcher = path.join(binDir, "md-preview.cmd");
+  const cmdQuote = (value) => `"${value.replaceAll("%", "%%")}"`;
+  fs.writeFileSync(launcher, `@echo off\r\n${cmdQuote(process.execPath)} ${cmdQuote(legacyAlias)} %*\r\n`);
   execFileSync(powershell, installerArgs, { cwd: tmpDir, env, encoding: "utf8" });
   assert.equal(fs.existsSync(ps1), false);
-  const launcher = path.join(binDir, "md-preview.cmd");
   const original = fs.readFileSync(launcher, "utf8");
 
   const failed = spawnSync(powershell, installerArgs, {
     cwd: tmpDir, env: { ...env, KMP_TEST_BROKEN_CLI: "1" }, encoding: "utf8",
   });
   assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /Could not verify the installed CLI/);
   assert.equal(fs.readFileSync(launcher, "utf8"), original);
   const version = execFileSync(powershell, ["-NoProfile", "-ExecutionPolicy", "Restricted", "-Command", "md-preview --version"], {
     cwd: workingDir, env: { ...env, PATH: `${binDir};${env.PATH}` }, encoding: "utf8",

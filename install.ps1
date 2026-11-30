@@ -209,6 +209,20 @@ function Resolve-Runtime([string]$Arch) {
   return Install-PortableNode $Arch
 }
 
+function Test-LegacyCliPath([string]$Candidate) {
+  if ($Candidate -notmatch '^(?:[a-z]:[\\/]|[\\/]{2})') { return $false }
+  try {
+    # Windows can expose the same folder as both an 8.3 name and a long path.
+    return [string]::Equals(
+      [IO.Path]::GetFullPath($Candidate),
+      [IO.Path]::GetFullPath($LegacyCli),
+      [StringComparison]::OrdinalIgnoreCase
+    )
+  } catch {
+    return $false
+  }
+}
+
 function Test-OwnedShim([string]$ShimPath) {
   $item = Get-Item -LiteralPath $ShimPath -ErrorAction SilentlyContinue
   if (-not $item -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -220,14 +234,15 @@ function Test-OwnedShim([string]$ShimPath) {
   # Older installers did not include a marker. Recognize their launchers by
   # the command shape and the exact CLI destination for this installation.
   if ($ShimPath.EndsWith(".ps1", [StringComparison]::OrdinalIgnoreCase)) {
-    $escaped = $LegacyCli.Replace("'", "''")
-    return ($content.StartsWith("& '") -and
-      ($content -split '\r?\n')[0].EndsWith("' '$escaped' @args", [StringComparison]::OrdinalIgnoreCase) -and
-      ($content -split '\r?\n')[1] -eq 'exit $LASTEXITCODE')
+    if ($content -notmatch '\A& ''(?:[^''\r\n]|'''')+'' ''(?<cli>(?:[^''\r\n]|'''')+)'' @args\r?\nexit \$LASTEXITCODE(?:\r?\n)?\z') {
+      return $false
+    }
+    return (Test-LegacyCliPath ($Matches.cli.Replace("''", "'")))
   }
-  $legacyArg = [Regex]::Escape($LegacyCli.Replace("%", "%%"))
-  return ($content.StartsWith("@echo off") -and
-    $content -match ('(?m)^"[^"\r\n]+" "' + $legacyArg + '" %\*\r?$'))
+  if (-not $content.StartsWith("@echo off") -or $content -notmatch '(?m)^"[^"\r\n]+" "(?<cli>(?:[^"%\r\n]|%%)+)" %\*\r?$') {
+    return $false
+  }
+  return (Test-LegacyCliPath ($Matches.cli.Replace("%%", "%")))
 }
 
 function Assert-ShimTargets {
@@ -416,7 +431,7 @@ function Install-Preview {
   $runtime = Resolve-Runtime $arch
   $NodeExe = $runtime.NodeExe
   $NpmCmd = $runtime.NpmCmd
-  $nodeVer = (& $NodeExe -v) | Select-Object -First 1
+  $nodeVer = & $NodeExe -v | Select-Object -First 1 -Wait
   if ($LASTEXITCODE -ne 0 -or -not $nodeVer) { throw "Could not run the selected Node.js runtime." }
   Write-Step "Using Node.js $nodeVer ($NodeExe)"
 
@@ -449,7 +464,7 @@ function Install-Preview {
     if (-not (Test-Path -LiteralPath $CliPath -PathType Leaf)) {
       throw "Installation failed: CLI entry not found at $CliPath"
     }
-    $installedVer = (& $NodeExe $CliPath --version) | Select-Object -First 1
+    $installedVer = & $NodeExe $CliPath --version | Select-Object -First 1 -Wait
     if ($LASTEXITCODE -ne 0 -or -not $installedVer) { throw "Could not verify the installed CLI." }
 
     New-Item -ItemType Directory -Path $StageDir | Out-Null
