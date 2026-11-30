@@ -9,6 +9,7 @@
 #   KATE_MD_PREVIEW_NO_MENU=1        Skip Windows right-click / Open With menu registration
 #   KATE_MD_PREVIEW_BROWSER=1        Configure right-click menu to use default browser tab
 #   KATE_MD_PREVIEW_NO_MODIFY_PATH=1 Skip adding bin dir to user PATH
+#   KATE_MD_PREVIEW_UNINSTALL=1     Uninstall using the same install and bin directories
 #   NODEJS_ORG_MIRROR                Node.js download mirror (default: https://nodejs.org/dist)
 
 $ErrorActionPreference = "Stop"
@@ -26,7 +27,16 @@ $PkgVersion = if ($env:KATE_MD_PREVIEW_VERSION) { $env:KATE_MD_PREVIEW_VERSION }
 $PkgSpec = $env:KATE_MD_PREVIEW_PACKAGE_SPEC
 $LocalAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $HOME "AppData\Local" }
 $InstallDir = if ($env:KATE_MD_PREVIEW_INSTALL_DIR) { $env:KATE_MD_PREVIEW_INSTALL_DIR } else { Join-Path $LocalAppData "kate-md-preview\install" }
-$BinDir = if ($env:KATE_MD_PREVIEW_BIN_DIR) { $env:KATE_MD_PREVIEW_BIN_DIR } else { Join-Path $LocalAppData "kate-md-preview\bin" }
+$DefaultBinDir = Join-Path $LocalAppData "kate-md-preview\bin"
+$BinDir = if ($env:KATE_MD_PREVIEW_BIN_DIR) { $env:KATE_MD_PREVIEW_BIN_DIR } else { $DefaultBinDir }
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+$BinDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BinDir)
+$ShimMarker = "@rem kate-md-preview installer: " + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($InstallDir.ToUpperInvariant()))
+$DefaultInstallDir = Join-Path $LocalAppData "kate-md-preview\install"
+$LegacyCli = Join-Path $InstallDir "app\node_modules\$PkgName\bin\cli.mjs"
+$PathRecord = Join-Path $InstallDir ".kate-md-preview-path"
+$ReleaseRoot = Join-Path $InstallDir "kate-md-preview-releases"
+$RuntimeRoot = Join-Path $InstallDir "kate-md-preview-runtimes"
 $NodeMirror = if ($env:NODEJS_ORG_MIRROR) { $env:NODEJS_ORG_MIRROR.TrimEnd("/") } else { "https://nodejs.org/dist" }
 $NodeRelease = if ($env:KATE_MD_PREVIEW_NODE_VERSION) { $env:KATE_MD_PREVIEW_NODE_VERSION } else { "latest-v22.x" }
 $NoMenu = ($env:KATE_MD_PREVIEW_NO_MENU -eq "1")
@@ -109,7 +119,7 @@ function Invoke-WebDownload([string]$Url, [string]$OutFile) {
     throw "Refusing non-HTTPS download URL: $Url"
   }
   # PowerShell 5.1 requires -UseBasicParsing; PowerShell 7+ ignores it cleanly
-  Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing
+  Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -TimeoutSec 180
 }
 
 function Install-PortableNode([string]$Arch) {
@@ -145,14 +155,15 @@ function Install-PortableNode([string]$Arch) {
       throw "Unexpected Node.js archive layout in $archiveName"
     }
 
-    $runtimeParent = Join-Path $InstallDir "runtime"
-    $runtimeDir = Join-Path $runtimeParent "node"
-    $stagedDir = Join-Path $runtimeParent (".node.new." + $PID)
+    $runtimeParent = $RuntimeRoot
+    $runtimeDir = Join-Path $runtimeParent ("node." + [Guid]::NewGuid().ToString("N"))
+    $candidateNode = Join-Path $extractedRoot.FullName "node.exe"
+    $candidateNpm = Join-Path $extractedRoot.FullName "npm.cmd"
+    if (-not (Test-NodeUsable $candidateNode) -or -not (Test-Path -LiteralPath $candidateNpm -PathType Leaf)) {
+      throw "Downloaded Node.js cannot run on this system or the archive is missing npm."
+    }
     New-Item -ItemType Directory -Path $runtimeParent -Force | Out-Null
-    if (Test-Path -LiteralPath $stagedDir) { Remove-Item -LiteralPath $stagedDir -Recurse -Force }
-    Move-Item -LiteralPath $extractedRoot.FullName -Destination $stagedDir
-    if (Test-Path -LiteralPath $runtimeDir) { Remove-Item -LiteralPath $runtimeDir -Recurse -Force }
-    Move-Item -LiteralPath $stagedDir -Destination $runtimeDir
+    Move-Item -LiteralPath $extractedRoot.FullName -Destination $runtimeDir
 
     $nodeExe = Join-Path $runtimeDir "node.exe"
     $npmCmd = Join-Path $runtimeDir "npm.cmd"
@@ -167,10 +178,17 @@ function Install-PortableNode([string]$Arch) {
 }
 
 function Resolve-Runtime([string]$Arch) {
-  $managedNode = Join-Path $InstallDir "runtime\node\node.exe"
-  $managedNpm = Join-Path $InstallDir "runtime\node\npm.cmd"
-  if ((Test-NodeUsable $managedNode) -and (Test-Path -LiteralPath $managedNpm -PathType Leaf)) {
-    return @{ NodeExe = $managedNode; NpmCmd = $managedNpm }
+  $candidates = @(Join-Path $InstallDir "runtime\node")
+  if (Test-Path -LiteralPath $RuntimeRoot -PathType Container) {
+    $candidates += (Get-ChildItem -LiteralPath $RuntimeRoot -Directory -Filter "node.*").FullName
+  }
+  foreach ($candidate in $candidates) {
+    if (-not $candidate) { continue }
+    $managedNode = Join-Path $candidate "node.exe"
+    $managedNpm = Join-Path $candidate "npm.cmd"
+    if ((Test-NodeUsable $managedNode) -and (Test-Path -LiteralPath $managedNpm -PathType Leaf)) {
+      return @{ NodeExe = $managedNode; NpmCmd = $managedNpm }
+    }
   }
 
   if ($env:KATE_MD_PREVIEW_FORCE_PORTABLE_NODE -ne "1") {
@@ -191,25 +209,103 @@ function Resolve-Runtime([string]$Arch) {
   return Install-PortableNode $Arch
 }
 
+function Test-OwnedShim([string]$ShimPath) {
+  $item = Get-Item -LiteralPath $ShimPath -ErrorAction SilentlyContinue
+  if (-not $item -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    return $false
+  }
+  $content = [IO.File]::ReadAllText($item.FullName)
+  if (($content -split '\r?\n') -contains $ShimMarker) { return $true }
+
+  # Older installers did not include a marker. Recognize their launchers by
+  # the command shape and the exact CLI destination for this installation.
+  if ($ShimPath.EndsWith(".ps1", [StringComparison]::OrdinalIgnoreCase)) {
+    $escaped = $LegacyCli.Replace("'", "''")
+    return ($content.StartsWith("& '") -and
+      ($content -split '\r?\n')[0].EndsWith("' '$escaped' @args", [StringComparison]::OrdinalIgnoreCase) -and
+      ($content -split '\r?\n')[1] -eq 'exit $LASTEXITCODE')
+  }
+  $legacyArg = [Regex]::Escape($LegacyCli.Replace("%", "%%"))
+  return ($content.StartsWith("@echo off") -and
+    $content -match ('(?m)^"[^"\r\n]+" "' + $legacyArg + '" %\*\r?$'))
+}
+
+function Assert-ShimTargets {
+  foreach ($name in @("md-preview", "kate-md-preview")) {
+    foreach ($extension in @("cmd", "ps1")) {
+      $target = Join-Path $BinDir "$name.$extension"
+      if ((Get-Item -LiteralPath $target -ErrorAction SilentlyContinue) -and -not (Test-OwnedShim $target)) {
+        throw "Refusing to replace an existing command: $target"
+      }
+    }
+  }
+}
+
 function Write-WindowsShims([string]$TargetBinDir, [string]$NodeExe, [string]$CliPath) {
-  New-Item -ItemType Directory -Path $TargetBinDir -Force | Out-Null
-  $escapedNodePs = $NodeExe.Replace("'", "''")
-  $escapedCliPs = $CliPath.Replace("'", "''")
   $escapedNodeCmd = $NodeExe.Replace("%", "%%")
   $escapedCliCmd = $CliPath.Replace("%", "%%")
   $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-  $utf8Bom = New-Object System.Text.UTF8Encoding($true)
   $hasNonAscii = ($NodeExe -match "[^\x00-\x7f]") -or ($CliPath -match "[^\x00-\x7f]")
 
+  $lines = @("@echo off", $ShimMarker, "setlocal DisableDelayedExpansion")
+  if ($hasNonAscii) {
+    $lines += @(
+      'for /f "tokens=2 delims=:" %%a in (''chcp'') do set "_kmp_cp=%%a"',
+      "chcp 65001 >nul 2>&1"
+    )
+  }
+  $lines += ('"' + $escapedNodeCmd + '" "' + $escapedCliCmd + '" %*')
+  $lines += 'set "_kmp_rc=%ERRORLEVEL%"'
+  if ($hasNonAscii) { $lines += 'if defined _kmp_cp chcp %_kmp_cp% >nul 2>&1' }
+  $lines += "exit /b %_kmp_rc%"
+  $cmdContent = ($lines -join "`r`n") + "`r`n"
+
   foreach ($name in @("md-preview", "kate-md-preview")) {
-    if ($hasNonAscii) {
-      $cmdContent = "@echo off`r`nsetlocal`r`nfor /f `"tokens=2 delims=:`" %%a in ('chcp') do set `"_kmp_cp=%%a`"`r`nchcp 65001 >nul 2>&1`r`n`"$escapedNodeCmd`" `"$escapedCliCmd`" %*`r`nset `"_kmp_rc=%ERRORLEVEL%`"`r`nif defined _kmp_cp chcp %_kmp_cp% >nul 2>&1`r`nexit /b %_kmp_rc%`r`n"
-    } else {
-      $cmdContent = "@echo off`r`n`"$escapedNodeCmd`" `"$escapedCliCmd`" %*`r`n"
+    [IO.File]::WriteAllText((Join-Path $TargetBinDir "$name.cmd"), $cmdContent, $utf8NoBom)
+  }
+}
+
+function Publish-WindowsShims([string]$StageDir) {
+  Assert-ShimTargets
+  $changes = @()
+  try {
+    foreach ($name in @("md-preview", "kate-md-preview")) {
+      $filename = "$name.cmd"
+      $target = Join-Path $BinDir $filename
+      $staged = Join-Path $StageDir $filename
+      $backup = Join-Path $StageDir "$filename.old"
+      if (Test-Path -LiteralPath $target) {
+        [IO.File]::Replace($staged, $target, $backup)
+      } else {
+        [IO.File]::Move($staged, $target)
+      }
+      $changes += @{ Target = $target; Backup = $backup }
     }
-    $ps1Content = "& '$escapedNodePs' '$escapedCliPs' @args`r`nexit `$LASTEXITCODE`r`n"
-    [System.IO.File]::WriteAllText((Join-Path $TargetBinDir "$name.cmd"), $cmdContent, $utf8NoBom)
-    [System.IO.File]::WriteAllText((Join-Path $TargetBinDir "$name.ps1"), $ps1Content, $utf8Bom)
+    foreach ($name in @("md-preview", "kate-md-preview")) {
+      $filename = "$name.ps1"
+      $target = Join-Path $BinDir $filename
+      if (Test-Path -LiteralPath $target) {
+        $backup = Join-Path $StageDir "$filename.old"
+        [IO.File]::Move($target, $backup)
+        $changes += @{ Target = $target; Backup = $backup }
+      }
+    }
+  } catch {
+    $publishError = $_
+    $rollbackFailed = $false
+    foreach ($change in $changes) {
+      try {
+        if (Test-Path -LiteralPath $change.Backup) {
+          [IO.File]::Copy($change.Backup, $change.Target, $true)
+        } elseif (Test-Path -LiteralPath $change.Target) {
+          [IO.File]::Delete($change.Target)
+        }
+      } catch {
+        $rollbackFailed = $true
+      }
+    }
+    if ($rollbackFailed) { $publishError.Exception.Data["PreserveInstallerFiles"] = $true }
+    throw $publishError
   }
 }
 
@@ -230,6 +326,7 @@ function Add-UserPathEntry([string]$Entry) {
   if (-not $exists) {
     $nextPath = if ($parts.Count -gt 0) { ($parts + $Entry) -join ";" } else { $Entry }
     [Environment]::SetEnvironmentVariable("Path", $nextPath, "User")
+    [IO.File]::AppendAllLines($PathRecord, [string[]]@($Entry))
     Write-Ok "Added $Entry to your user PATH"
   }
   if (-not (($env:Path -split ";") | Where-Object { $_.TrimEnd("\").Equals($normalized, [System.StringComparison]::OrdinalIgnoreCase) })) {
@@ -237,92 +334,181 @@ function Add-UserPathEntry([string]$Entry) {
   }
 }
 
-$arch = Get-WindowsArch
-Write-Host "* Installing $PkgName (win/$arch)" -ForegroundColor Cyan
+function Invoke-InstalledCommand([string]$Command) {
+  foreach ($name in @("md-preview", "kate-md-preview")) {
+    $launcher = Join-Path $BinDir "$name.cmd"
+    if (Test-OwnedShim $launcher) {
+      $ErrorActionPreference = "Continue"
+      & $launcher $Command
+      if ($LASTEXITCODE -ne 0) { throw "$Command exited with code $LASTEXITCODE" }
+      return
+    }
+  }
+}
 
-# Best-effort stop any running daemon before upgrading files on Windows
-$existingCli = Join-Path $InstallDir "app\node_modules\$PkgName\bin\cli.mjs"
-$existingNode = Join-Path $InstallDir "runtime\node\node.exe"
-if ((Test-Path -LiteralPath $existingCli -PathType Leaf) -and (Test-Path -LiteralPath $existingNode -PathType Leaf)) {
+function Remove-UserPathEntry {
+  $entry = $BinDir.TrimEnd("\")
+  $recorded = (Test-Path -LiteralPath $PathRecord -PathType Leaf) -and
+    ([IO.File]::ReadAllLines($PathRecord) -contains $BinDir)
+  $legacy = $BinDir -eq $DefaultBinDir -and (Test-Path -LiteralPath $LegacyCli -PathType Leaf)
+  if (-not ($recorded -or $legacy)) { return }
+
+  $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+  if ($userPath) {
+    $remaining = ($userPath -split ";" | Where-Object { $_.TrimEnd("\") -ne $entry }) -join ";"
+    if ($remaining -ne $userPath) {
+      [Environment]::SetEnvironmentVariable("Path", $remaining, "User")
+    }
+  }
+  $env:Path = ($env:Path -split ";" | Where-Object { $_.TrimEnd("\") -ne $entry }) -join ";"
+  if ($recorded) {
+    $otherEntries = @([IO.File]::ReadAllLines($PathRecord) | Where-Object { $_ -ne $BinDir })
+    if ($otherEntries.Count -eq 0) {
+      [IO.File]::Delete($PathRecord)
+    } else {
+      [IO.File]::WriteAllLines($PathRecord, [string[]]$otherEntries)
+    }
+  }
+}
+
+function Uninstall-Preview {
+  Invoke-InstalledCommand "--stop"
+  Invoke-InstalledCommand "uninstall-menu"
+  Remove-UserPathEntry
+
+  foreach ($name in @("md-preview", "kate-md-preview")) {
+    foreach ($extension in @("cmd", "ps1")) {
+      $target = Join-Path $BinDir "$name.$extension"
+      if (Test-OwnedShim $target) { [IO.File]::Delete($target) }
+    }
+  }
+  foreach ($item in @(
+    @{ Root = $ReleaseRoot; Match = '^release\.[0-9a-f]{32}$' },
+    @{ Root = $RuntimeRoot; Match = '^node\.[0-9a-f]{32}$' }
+  )) {
+    $rootEntry = Get-Item -LiteralPath $item.Root -ErrorAction SilentlyContinue
+    if (-not $rootEntry -or -not $rootEntry.PSIsContainer -or ($rootEntry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      continue
+    }
+    foreach ($directory in (Get-ChildItem -LiteralPath $item.Root -Directory)) {
+      if ($directory.Name -match $item.Match -and -not ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Remove-Item -LiteralPath $directory.FullName -Recurse -Force
+      }
+    }
+  }
+  # The legacy installer used these generic subdirectory names.
+  # Only remove the complete legacy layout at the app's dedicated default path.
+  if ($InstallDir -eq $DefaultInstallDir -and (Test-Path -LiteralPath $LegacyCli -PathType Leaf)) {
+    Remove-Item -LiteralPath (Join-Path $InstallDir "app") -Recurse -Force
+    $legacyRuntime = Join-Path $InstallDir "runtime\node"
+    if (Test-Path -LiteralPath $legacyRuntime -PathType Container) {
+      Remove-Item -LiteralPath $legacyRuntime -Recurse -Force
+    }
+  }
+  Write-Ok "Uninstalled standalone launchers and releases. Preview security settings were preserved."
+}
+
+function Install-Preview {
+  Assert-ShimTargets
+  $arch = Get-WindowsArch
+  Write-Host "* Installing $PkgName (win/$arch)" -ForegroundColor Cyan
+
+  $runtime = Resolve-Runtime $arch
+  $NodeExe = $runtime.NodeExe
+  $NpmCmd = $runtime.NpmCmd
+  $nodeVer = (& $NodeExe -v) | Select-Object -First 1
+  if ($LASTEXITCODE -ne 0 -or -not $nodeVer) { throw "Could not run the selected Node.js runtime." }
+  Write-Step "Using Node.js $nodeVer ($NodeExe)"
+
+  $AppDir = Join-Path $ReleaseRoot ("release." + [Guid]::NewGuid().ToString("N"))
+  $StageDir = Join-Path $BinDir (".kate-md-preview-shims." + [Guid]::NewGuid().ToString("N"))
+  $published = $false
+  $keepFiles = $false
   try {
-    $prevEapStop = $ErrorActionPreference
+    New-Item -ItemType Directory -Path $AppDir -Force | Out-Null
+    $appPkgJson = Join-Path $AppDir "package.json"
+    [IO.File]::WriteAllText($appPkgJson, '{"private":true}', [Text.Encoding]::ASCII)
+    $installTarget = if ($PkgSpec) { $PkgSpec } else { "$PkgName@$PkgVersion" }
+    Write-Step "Installing $installTarget into $AppDir..."
+
+    $nodeDir = Split-Path -Parent $NodeExe
+    $prevPath = $env:Path
+    $prevEap = $ErrorActionPreference
+    $env:Path = "$nodeDir;$env:Path"
     $ErrorActionPreference = "Continue"
-    $null = & $existingNode $existingCli --stop 2>$null
+    try {
+      $null = & $NpmCmd install --prefix $AppDir --omit=dev --no-audit --no-fund --no-save --package-lock=false $installTarget
+      $npmExit = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $prevEap
+      $env:Path = $prevPath
+    }
+    if ($npmExit -ne 0) { throw "npm install exited with code $npmExit" }
+
+    $CliPath = Join-Path $AppDir "node_modules\$PkgName\bin\cli.mjs"
+    if (-not (Test-Path -LiteralPath $CliPath -PathType Leaf)) {
+      throw "Installation failed: CLI entry not found at $CliPath"
+    }
+    $installedVer = (& $NodeExe $CliPath --version) | Select-Object -First 1
+    if ($LASTEXITCODE -ne 0 -or -not $installedVer) { throw "Could not verify the installed CLI." }
+
+    New-Item -ItemType Directory -Path $StageDir | Out-Null
+    Write-WindowsShims -TargetBinDir $StageDir -NodeExe $NodeExe -CliPath $CliPath
+    try { Invoke-InstalledCommand "--stop" } catch { Write-Warn "The running preview daemon could not be stopped." }
+    Publish-WindowsShims $StageDir
+    $published = $true
   } catch {
-    # ignore
+    $keepFiles = $_.Exception.Data.Contains("PreserveInstallerFiles")
+    if ($keepFiles) { Write-Warn "Launcher recovery was incomplete. Kept backups in $StageDir and release files in $AppDir." }
+    throw
   } finally {
-    $ErrorActionPreference = $prevEapStop
+    if (-not $keepFiles -and (Test-Path -LiteralPath $StageDir)) {
+      Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (-not $keepFiles -and -not $published -and (Test-Path -LiteralPath $AppDir)) {
+      Remove-Item -LiteralPath $AppDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
   }
+
+  if (-not $NoModifyPath) {
+    try { Add-UserPathEntry $BinDir } catch { Write-Warn "Could not update user PATH. Use the full path to the launcher." }
+  }
+  Write-Ok "Installed $PkgName v$installedVer"
+  Write-Host "  $BinDir\md-preview.cmd"
+  Write-Host "  $BinDir\kate-md-preview.cmd"
+
+  if (-not $NoMenu) {
+    Write-Step "Registering Windows right-click menu (Open With)..."
+    $menuArgs = @($CliPath, "install-menu")
+    if ($UseBrowser) { $menuArgs += "--browser" }
+    $prevMenuEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+      & $NodeExe @menuArgs
+      if ($LASTEXITCODE -ne 0) { Write-Warn "Menu registration failed. Retry with md-preview.cmd install-menu." }
+    } catch {
+      Write-Warn "Menu registration failed. Retry with md-preview.cmd install-menu."
+    } finally {
+      $ErrorActionPreference = $prevMenuEap
+    }
+  }
+  Write-Host ""
+  Write-Ok "Ready! Try: md-preview --app README.md"
+  Write-Host "  (Open a new terminal if 'md-preview' is not yet recognized in existing shells.)"
 }
 
-$runtime = Resolve-Runtime $arch
-$NodeExe = $runtime.NodeExe
-$NpmCmd = $runtime.NpmCmd
-$nodeVer = (& $NodeExe -v) | Select-Object -First 1
-Write-Step "Using Node.js $nodeVer ($NodeExe)"
-
-$AppDir = Join-Path $InstallDir "app"
-New-Item -ItemType Directory -Path $AppDir -Force | Out-Null
-$appPkgJson = Join-Path $AppDir "package.json"
-if (-not (Test-Path -LiteralPath $appPkgJson -PathType Leaf)) {
-  [System.IO.File]::WriteAllText($appPkgJson, "{`"private`":true}`n", [System.Text.Encoding]::ASCII)
-}
-$staleLock = Join-Path $AppDir "package-lock.json"
-if (Test-Path -LiteralPath $staleLock -PathType Leaf) {
-  Remove-Item -LiteralPath $staleLock -Force
-}
-
-$installTarget = if ($PkgSpec) { $PkgSpec } else { "$PkgName@$PkgVersion" }
-Write-Step "Installing $installTarget into $AppDir..."
-
-$nodeDir = Split-Path -Parent $NodeExe
-$prevPath = $env:Path
-$prevEap = $ErrorActionPreference
-$env:Path = "$nodeDir;$env:Path"
-$ErrorActionPreference = "Continue"
+New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
+$lockFile = Join-Path $BinDir ".kate-md-preview-install.lock"
+$installLock = [IO.FileStream]::new(
+  $lockFile, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite,
+  [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose
+)
 try {
-  $null = & $NpmCmd install --prefix $AppDir --omit=dev --no-audit --no-fund --no-save --package-lock=false $installTarget
-  $npmExit = $LASTEXITCODE
+  if ($env:KATE_MD_PREVIEW_UNINSTALL -eq "1") {
+    Uninstall-Preview
+  } else {
+    Install-Preview
+  }
 } finally {
-  $ErrorActionPreference = $prevEap
-  $env:Path = $prevPath
+  $installLock.Dispose()
 }
-if ($npmExit -ne 0) {
-  throw "npm install exited with code $npmExit"
-}
-
-$CliPath = Join-Path $AppDir "node_modules\$PkgName\bin\cli.mjs"
-if (-not (Test-Path -LiteralPath $CliPath -PathType Leaf)) {
-  throw "Installation failed: CLI entry not found at $CliPath"
-}
-
-Write-WindowsShims -TargetBinDir $BinDir -NodeExe $NodeExe -CliPath $CliPath
-if (-not $NoModifyPath) {
-  Add-UserPathEntry $BinDir
-}
-
-$installedVer = (& $NodeExe $CliPath --version) | Select-Object -First 1
-Write-Ok "Installed $PkgName v$installedVer"
-Write-Host "  $BinDir\md-preview.cmd"
-Write-Host "  $BinDir\kate-md-preview.cmd"
-
-if (-not $NoMenu) {
-  Write-Step "Registering Windows right-click menu (Open With)..."
-  $menuArgs = @($CliPath, "install-menu")
-  if ($UseBrowser) { $menuArgs += "--browser" }
-  $prevMenuEap = $ErrorActionPreference
-  $ErrorActionPreference = "Continue"
-  try {
-    & $NodeExe @menuArgs
-    $menuExit = $LASTEXITCODE
-  } finally {
-    $ErrorActionPreference = $prevMenuEap
-  }
-  if ($menuExit -ne 0) {
-    throw "install-menu exited with code $menuExit"
-  }
-}
-
-Write-Host ""
-Write-Ok "Ready! Try: md-preview --app README.md"
-Write-Host "  (Open a new terminal if 'md-preview' is not yet recognized in existing shells.)"

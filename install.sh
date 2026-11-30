@@ -108,12 +108,35 @@ sh_quote() {
 }
 
 TMP_DIR=""
+RELEASE_DIR=""
+SHIM_STAGE=""
+INSTALL_LOCK=""
+PUBLISHING=0
 cleanup() {
+  rollback_failed=0
+  if [ "$PUBLISHING" = "1" ]; then
+    for shim in md-preview kate-md-preview; do
+      if [ -f "$SHIM_STAGE/$shim.old" ]; then
+        mv -f "$SHIM_STAGE/$shim.old" "$BIN_DIR/$shim" || rollback_failed=1
+      elif [ ! -f "$SHIM_STAGE/$shim" ]; then
+        rm -f "$BIN_DIR/$shim" || rollback_failed=1
+      fi
+    done
+  fi
+  if [ "$rollback_failed" = "0" ]; then
+    if [ -n "$SHIM_STAGE" ]; then rm -rf "$SHIM_STAGE"; fi
+    if [ -n "$RELEASE_DIR" ]; then rm -rf "$RELEASE_DIR"; fi
+  else
+    warn "Launcher recovery was incomplete. Kept backups in $SHIM_STAGE and release files in $RELEASE_DIR."
+  fi
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
   fi
+  if [ -n "$INSTALL_LOCK" ]; then rmdir "$INSTALL_LOCK"; fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 need_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
@@ -127,10 +150,10 @@ download_file() {
     *) die "Refusing non-HTTPS download URL: $dl_url" ;;
   esac
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --proto '=https' --tlsv1.2 "$dl_url" -o "$dl_out"
+    curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 180 "$dl_url" -o "$dl_out"
   elif command -v wget >/dev/null 2>&1; then
     # Plain POSIX/BusyBox-compatible wget flags (HTTPS already enforced above)
-    wget -q -O "$dl_out" "$dl_url"
+    wget -q -T 20 -t 2 -O "$dl_out" "$dl_url"
   else
     die "Neither curl nor wget is available to download files."
   fi
@@ -286,28 +309,30 @@ install_portable_node() {
 
   runtime_parent="$INSTALL_DIR/runtime"
   runtime_dir="$runtime_parent/node"
-  staged_dir="$runtime_parent/.node.new.$$"
   mkdir -p "$runtime_parent"
-  rm -rf "$staged_dir"
-  mv "$extracted_root" "$staged_dir"
-  rm -rf "$runtime_dir"
-  mv "$staged_dir" "$runtime_dir"
-
-  NODE_BIN="$runtime_dir/bin/node"
-  NPM_BIN="$runtime_dir/bin/npm"
-  if ! check_node_usable "$NODE_BIN"; then
+  if ! check_node_usable "$extracted_root/bin/node" || [ ! -x "$extracted_root/bin/npm" ]; then
     die "Downloaded Node.js binary could not run on this system. Please install Node.js >= 20 manually and re-run."
   fi
+  if [ -e "$runtime_dir" ] || [ -L "$runtime_dir" ]; then
+    runtime_dir=$(mktemp -d "$runtime_parent/node.XXXXXX")
+  else
+    mkdir "$runtime_dir"
+  fi
+  mv "$extracted_root" "$runtime_dir/release"
+
+  NODE_BIN="$runtime_dir/release/bin/node"
+  NPM_BIN="$runtime_dir/release/bin/npm"
   ok "Installed isolated Node.js $("$NODE_BIN" -v) to $runtime_dir"
 }
 
 resolve_runtime() {
-  managed_node="$INSTALL_DIR/runtime/node/bin/node"
-  if check_node_usable "$managed_node" && [ -x "$INSTALL_DIR/runtime/node/bin/npm" ]; then
-    NODE_BIN="$managed_node"
-    NPM_BIN=$(find_npm_for_node "$managed_node")
-    return 0
-  fi
+  for managed_bin in "$INSTALL_DIR/runtime/node/release/bin" "$INSTALL_DIR/runtime/node/bin" "$INSTALL_DIR"/runtime/node.*/release/bin; do
+    if check_node_usable "$managed_bin/node" && [ -x "$managed_bin/npm" ]; then
+      NODE_BIN="$managed_bin/node"
+      NPM_BIN="$managed_bin/npm"
+      return 0
+    fi
+  done
 
   if [ -z "${KATE_MD_PREVIEW_FORCE_PORTABLE_NODE:-}" ] && command -v node >/dev/null 2>&1; then
     sys_node=$(command -v node)
@@ -330,13 +355,30 @@ write_wrapper() {
   w_path="$1"
   w_node="$2"
   w_cli="$3"
-  w_tmp="${w_path}.tmp.$$"
-  cat >"$w_tmp" <<EOF
+  cat >"$w_path" <<EOF
 #!/bin/sh
+# kate-md-preview installer: $INSTALL_DIR
 exec $(sh_quote "$w_node") $(sh_quote "$w_cli") "\$@"
 EOF
-  chmod 0755 "$w_tmp"
-  mv "$w_tmp" "$w_path"
+  chmod 0755 "$w_path"
+}
+
+check_shim() {
+  shim_path="$1"
+  if [ ! -e "$shim_path" ] && [ ! -L "$shim_path" ]; then return 0; fi
+  if [ -f "$shim_path" ] && [ ! -L "$shim_path" ]; then
+    if grep -Fxq "# kate-md-preview installer: $INSTALL_DIR" "$shim_path"; then return 0; fi
+    for legacy_dir in "$INSTALL_DIR" "$LEGACY_INSTALL_DIR"; do
+      legacy_suffix=" $(sh_quote "$legacy_dir/app/node_modules/$PKG_NAME/bin/cli.mjs") \"\$@\""
+      if KMP_LEGACY_SUFFIX="$legacy_suffix" awk '
+        BEGIN { suffix = ENVIRON["KMP_LEGACY_SUFFIX"] }
+        NR == 1 { valid = ($0 == "#!/bin/sh") }
+        NR == 2 { valid = valid && /^exec '\''/ && substr($0, length($0) - length(suffix) + 1) == suffix }
+        END { exit !(NR == 2 && valid) }
+      ' "$shim_path"; then return 0; fi
+    done
+  fi
+  die "Refusing to replace an existing command: $shim_path"
 }
 
 print_path_hint() {
@@ -372,16 +414,28 @@ main() {
   detect_platform
   say "${C_CYAN}${G_BRAND}${C_RESET} ${C_BOLD}Installing ${PKG_NAME}${C_RESET} ${C_DIM}(${OS}/${ARCH})${C_RESET}"
 
+  LEGACY_INSTALL_DIR="$INSTALL_DIR"
+  case "$INSTALL_DIR" in /*) ;; *) INSTALL_DIR="$PWD/$INSTALL_DIR" ;; esac
+  case "$BIN_DIR" in /*) ;; *) BIN_DIR="$PWD/$BIN_DIR" ;; esac
+  mkdir -p "$INSTALL_DIR" "$BIN_DIR"
+  INSTALL_DIR=$(cd "$INSTALL_DIR" && pwd -P)
+  BIN_DIR=$(cd "$BIN_DIR" && pwd -P)
+  case "$INSTALL_DIR" in *'
+'*) die "Install directory cannot contain a newline." ;; esac
+  lock_path="$BIN_DIR/.kate-md-preview-install.lock"
+  mkdir "$lock_path" 2>/dev/null || die "Installer lock already exists: $lock_path"
+  INSTALL_LOCK="$lock_path"
+  check_shim "$BIN_DIR/md-preview"
+  check_shim "$BIN_DIR/kate-md-preview"
+
   resolve_runtime
   node_ver=$("$NODE_BIN" -v)
   info "Using Node.js ${node_ver} (${NODE_BIN})"
 
-  app_dir="$INSTALL_DIR/app"
-  mkdir -p "$app_dir"
-  if [ ! -f "$app_dir/package.json" ]; then
-    printf '{"private":true}\n' >"$app_dir/package.json"
-  fi
-  rm -f "$app_dir/package-lock.json"
+  mkdir -p "$INSTALL_DIR/releases"
+  RELEASE_DIR=$(mktemp -d "$INSTALL_DIR/releases/release.XXXXXX")
+  app_dir="$RELEASE_DIR"
+  printf '{"private":true}\n' >"$app_dir/package.json"
 
   if [ -n "$PKG_SPEC" ]; then
     install_target="$PKG_SPEC"
@@ -404,11 +458,23 @@ main() {
     die "Installation failed: CLI entry not found at $cli_path"
   fi
 
-  mkdir -p "$BIN_DIR"
-  write_wrapper "$BIN_DIR/md-preview" "$NODE_BIN" "$cli_path"
-  write_wrapper "$BIN_DIR/kate-md-preview" "$NODE_BIN" "$cli_path"
-
   installed_ver=$("$NODE_BIN" "$cli_path" --version)
+  [ -n "$installed_ver" ] || die "Could not verify the installed CLI."
+
+  if [ -x "$BIN_DIR/md-preview" ]; then
+    "$BIN_DIR/md-preview" --stop >/dev/null 2>&1 || warn "The running preview daemon could not be stopped."
+  fi
+  SHIM_STAGE=$(mktemp -d "$BIN_DIR/.kate-md-preview-shims.XXXXXX")
+  for shim in md-preview kate-md-preview; do
+    check_shim "$BIN_DIR/$shim"
+    write_wrapper "$SHIM_STAGE/$shim" "$NODE_BIN" "$cli_path"
+    if [ -f "$BIN_DIR/$shim" ]; then cp -p "$BIN_DIR/$shim" "$SHIM_STAGE/$shim.old"; fi
+  done
+  PUBLISHING=1
+  mv -f "$SHIM_STAGE/md-preview" "$BIN_DIR/md-preview"
+  mv -f "$SHIM_STAGE/kate-md-preview" "$BIN_DIR/kate-md-preview"
+  PUBLISHING=0 RELEASE_DIR=""
+
   ok "Installed ${PKG_NAME} v${installed_ver}"
   say "  ${C_DIM}${BIN_DIR}/md-preview${C_RESET}"
   say "  ${C_DIM}${BIN_DIR}/kate-md-preview${C_RESET}"
@@ -416,9 +482,9 @@ main() {
   if [ "$NO_MENU" != "1" ]; then
     info "Registering OS right-click menu (Open With)..."
     if [ "$USE_BROWSER" = "1" ]; then
-      "$NODE_BIN" "$cli_path" install-menu --browser
+      "$NODE_BIN" "$cli_path" install-menu --browser || warn "Menu registration failed. Retry with md-preview install-menu --browser."
     else
-      "$NODE_BIN" "$cli_path" install-menu
+      "$NODE_BIN" "$cli_path" install-menu || warn "Menu registration failed. Retry with md-preview install-menu."
     fi
   fi
 

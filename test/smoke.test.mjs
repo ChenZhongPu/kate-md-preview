@@ -2181,7 +2181,10 @@ test("standalone installers (install.sh & install.ps1) run install-menu by defau
     fs.mkdirSync(toolBinDir, { recursive: true });
 
     // Expose only required POSIX utilities so host /usr/bin/kate does not leak into detection tests
-    for (const cmd of ["sh", "uname", "sed", "awk", "dirname", "basename", "chmod", "mv", "rm", "mkdir", "cat", "cp", "ln", "env"]) {
+    for (const cmd of [
+      "sh", "uname", "sed", "awk", "dirname", "basename", "chmod", "mv", "rm", "mkdir",
+      "cat", "cp", "ln", "env", "grep", "mktemp", "rmdir", "osacompile", "plutil", "codesign",
+    ]) {
       for (const dir of ["/usr/bin", "/bin"]) {
         const candidate = path.join(dir, cmd);
         if (fs.existsSync(candidate)) {
@@ -2208,6 +2211,7 @@ test("standalone installers (install.sh & install.ps1) run install-menu by defau
         'mkdir -p "$target"',
         `cp -R ${JSON.stringify(path.join(packageRoot, "bin"))} ${JSON.stringify(path.join(packageRoot, "src"))} ${JSON.stringify(path.join(packageRoot, "package.json"))} "$target/"`,
         `ln -s ${JSON.stringify(path.join(packageRoot, "node_modules"))} "$target/node_modules"`,
+        'if [ "${KMP_TEST_BROKEN_CLI:-}" = "1" ]; then printf "process.exit(1);\\n" >"$target/bin/cli.mjs"; fi',
         "",
       ].join("\n"),
       { mode: 0o755 }
@@ -2224,6 +2228,15 @@ test("standalone installers (install.sh & install.ps1) run install-menu by defau
       PATH: toolBinDir,
     };
 
+    fs.mkdirSync(binDir);
+    const launcher = path.join(binDir, "md-preview");
+    fs.writeFileSync(launcher, "#!/bin/sh\ntrue\n", { mode: 0o755 });
+    const conflict = spawnSync("sh", [shPath, "--no-menu"], { env: baseEnv, encoding: "utf8" });
+    assert.equal(conflict.status, 1);
+    assert.match(conflict.stderr, /Refusing to replace an existing command/);
+    assert.equal(fs.readFileSync(launcher, "utf8"), "#!/bin/sh\ntrue\n");
+    fs.unlinkSync(launcher);
+
     // 1. Default run without Kate installed: installs CLI + runs install-menu, no Kate hint, no Kate tools
     const out1 = execFileSync("sh", [shPath], { env: baseEnv, encoding: "utf8" });
     assert.ok(fs.existsSync(path.join(binDir, "md-preview")));
@@ -2234,6 +2247,14 @@ test("standalone installers (install.sh & install.ps1) run install-menu by defau
     );
     assert.doesNotMatch(out1, /install-kate/);
     assert.equal(fs.existsSync(path.join(xdgConfig, "kate", "externaltools")), false);
+
+    const originalLauncher = fs.readFileSync(launcher, "utf8");
+    const failedUpdate = spawnSync("sh", [shPath, "--no-menu"], {
+      env: { ...baseEnv, KMP_TEST_BROKEN_CLI: "1" }, encoding: "utf8",
+    });
+    assert.equal(failedUpdate.status, 1);
+    assert.equal(fs.readFileSync(launcher, "utf8"), originalLauncher);
+    assert.equal(execFileSync(launcher, ["--version"], { env: baseEnv, encoding: "utf8" }).trim(), pkg.version);
     if (process.platform === "linux") {
       assert.ok(fs.existsSync(path.join(xdgData, "applications", "kate-md-preview-open.desktop")));
       assert.ok(fs.existsSync(path.join(xdgData, "kio", "servicemenus", "kate-md-preview.desktop")));
@@ -2259,7 +2280,95 @@ test("standalone installers (install.sh & install.ps1) run install-menu by defau
       encoding: "utf8",
     });
     assert.equal(fs.existsSync(path.join(xdgDataNoMenu, "applications", "kate-md-preview-open.desktop")), false);
+
+    execFileSync("sh", [shPath, "--no-menu"], {
+      cwd: tmpRoot,
+      env: { ...baseEnv, KATE_MD_PREVIEW_INSTALL_DIR: "relative opt", KATE_MD_PREVIEW_BIN_DIR: "relative bin" },
+      encoding: "utf8",
+    });
+    assert.equal(
+      execFileSync(path.join(tmpRoot, "relative bin", "md-preview"), ["--version"], {
+        cwd: fakeHome, env: baseEnv, encoding: "utf8",
+      }).trim(),
+      pkg.version
+    );
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test("Windows installer migrates owned shims, preserves upgrades, and uninstalls without removing trust", {
+  skip: process.platform !== "win32",
+}, (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kate-md-test-powershell-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const toolsDir = path.join(tmpDir, "tools");
+  const binDir = path.join(tmpDir, "relative bin");
+  const workingDir = path.join(tmpDir, "other directory");
+  for (const dir of [toolsDir, binDir, workingDir]) fs.mkdirSync(dir);
+  fs.copyFileSync(process.execPath, path.join(toolsDir, "node.exe"));
+  fs.writeFileSync(path.join(toolsDir, "npm.cmd"), '@echo off\r\n"%~dp0node.exe" "%~dp0mock-npm.mjs" %*\r\n');
+  fs.writeFileSync(path.join(toolsDir, "mock-npm.mjs"), `
+    import fs from "node:fs";
+    import path from "node:path";
+    const args = process.argv.slice(2);
+    const prefix = args[args.indexOf("--prefix") + 1];
+    const bin = path.join(prefix, "node_modules", "kate-md-preview", "bin");
+    fs.mkdirSync(bin, { recursive: true });
+    const cli = process.env.KMP_TEST_BROKEN_CLI === "1"
+      ? "process.exit(1);"
+      : 'if (process.argv.includes("--version")) console.log("fixture-version");';
+    fs.writeFileSync(path.join(bin, "cli.mjs"), cli);
+  `);
+  const localAppData = path.join(tmpDir, "LocalAppData");
+  const trustDir = path.join(localAppData, "kate-md-preview", "trusted.json.d");
+  fs.mkdirSync(trustDir, { recursive: true });
+  fs.writeFileSync(path.join(trustDir, "fixture.json"), "{}");
+
+  const systemRoot = process.env.SystemRoot || "C:\\Windows";
+  const powershell = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const installer = path.join(__dirname, "..", "install.ps1");
+  const env = {
+    ...process.env,
+    LOCALAPPDATA: localAppData,
+    PATH: `${toolsDir};${process.env.PATH}`,
+    KATE_MD_PREVIEW_INSTALL_DIR: "relative install",
+    KATE_MD_PREVIEW_BIN_DIR: "relative bin",
+    KATE_MD_PREVIEW_NO_MENU: "1",
+    KATE_MD_PREVIEW_NO_MODIFY_PATH: "1",
+    KATE_MD_PREVIEW_FORCE_PORTABLE_NODE: "0",
+    KATE_MD_PREVIEW_UNINSTALL: "0",
+  };
+
+  const ps1 = path.join(binDir, "md-preview.ps1");
+  const installerArgs = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", installer];
+  fs.writeFileSync(ps1, "existing command");
+  const conflict = spawnSync(powershell, installerArgs, { cwd: tmpDir, env, encoding: "utf8" });
+  assert.notEqual(conflict.status, 0);
+  assert.match(conflict.stderr, /Refusing to replace an existing command/);
+  assert.equal(fs.readFileSync(ps1, "utf8"), "existing command");
+
+  const legacyCli = path.join(tmpDir, "relative install", "app", "node_modules", "kate-md-preview", "bin", "cli.mjs");
+  const psQuote = (value) => `'${value.replaceAll("'", "''")}'`;
+  fs.writeFileSync(ps1, `& ${psQuote(process.execPath)} ${psQuote(legacyCli)} @args\r\nexit $LASTEXITCODE\r\n`);
+  execFileSync(powershell, installerArgs, { cwd: tmpDir, env, encoding: "utf8" });
+  assert.equal(fs.existsSync(ps1), false);
+  const launcher = path.join(binDir, "md-preview.cmd");
+  const original = fs.readFileSync(launcher, "utf8");
+
+  const failed = spawnSync(powershell, installerArgs, {
+    cwd: tmpDir, env: { ...env, KMP_TEST_BROKEN_CLI: "1" }, encoding: "utf8",
+  });
+  assert.notEqual(failed.status, 0);
+  assert.equal(fs.readFileSync(launcher, "utf8"), original);
+  const version = execFileSync(powershell, ["-NoProfile", "-ExecutionPolicy", "Restricted", "-Command", "md-preview --version"], {
+    cwd: workingDir, env: { ...env, PATH: `${binDir};${env.PATH}` }, encoding: "utf8",
+  });
+  assert.equal(version.trim(), "fixture-version");
+
+  execFileSync(powershell, installerArgs, {
+    cwd: tmpDir, env: { ...env, KATE_MD_PREVIEW_UNINSTALL: "1" }, encoding: "utf8",
+  });
+  assert.equal(fs.existsSync(launcher), false);
+  assert.ok(fs.existsSync(path.join(trustDir, "fixture.json")));
 });

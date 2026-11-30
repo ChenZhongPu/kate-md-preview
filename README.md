@@ -68,6 +68,8 @@ What the installer sets up (user-level only, no `sudo` or Administrator privileg
 - Automatically runs `install-menu` to register **Right-click → Open With → Markdown Preview** in your OS file manager.
 - On Linux, if KDE Kate is detected, prints an optional hint to run `kate-md-preview install-kate` without modifying Kate automatically.
 
+Windows installs native `.cmd` launchers and adds their directory to the user PATH. On macOS and Linux, the installer prints PATH setup instructions if needed. Upgrades validate the new CLI in a separate directory before switching the launchers. If menu registration fails, the installer reports how to retry it.
+
 <details>
 <summary>Installer options &amp; uninstall</summary>
 
@@ -76,14 +78,20 @@ What the installer sets up (user-level only, no `sudo` or Administrator privileg
 - Pin a specific version or Node.js mirror: `KATE_MD_PREVIEW_VERSION=1.5.1`, `NODEJS_ORG_MIRROR=https://...`.
 - **Uninstall (macOS / Linux)**:
   ```bash
+  md-preview --stop
   md-preview uninstall-menu
   rm -rf ~/.local/opt/kate-md-preview ~/.local/bin/md-preview ~/.local/bin/kate-md-preview
   ```
 - **Uninstall (Windows PowerShell)**:
   ```powershell
-  md-preview uninstall-menu
-  Remove-Item -Recurse -Force "$env:LOCALAPPDATA\kate-md-preview"
+  $env:KATE_MD_PREVIEW_UNINSTALL = '1'
+  try {
+    powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/ChenZhongPu/kate-md-preview/main/install.ps1 | iex"
+  } finally {
+    Remove-Item Env:KATE_MD_PREVIEW_UNINSTALL
+  }
   ```
+  Use the same directory overrides as during installation. Uninstall removes the managed launchers, releases, and PATH entry while preserving preview security settings.
 
 </details>
 
