@@ -1,6 +1,7 @@
 # kate-md-preview
 
 [![npm version](https://img.shields.io/npm/v/kate-md-preview?logo=npm&label=npm)](https://www.npmjs.com/package/kate-md-preview)
+[![CI](https://github.com/ChenZhongPu/kate-md-preview/actions/workflows/ci.yml/badge.svg)](https://github.com/ChenZhongPu/kate-md-preview/actions/workflows/ci.yml)
 
 A lightweight, **editor-agnostic** local GitHub-style Markdown live previewer (`md-preview` / `kate-md-preview`)—works as a **standalone CLI / app window**, integrates directly into your **OS right-click ("Open With") menu**, and includes optional **KDE Kate** bindings.
 
