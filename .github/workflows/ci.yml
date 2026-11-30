@@ -9,27 +9,31 @@ on:
 permissions:
   contents: read
 
+env:
+  UPGRADE_FROM_VERSION: "1.5.0"
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   unit-tests:
-    name: Unit tests (${{ matrix.os }})
+    name: Unit tests (${{ matrix.os }}, Node.js ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [20, 22]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js ${{ matrix.node }}
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
           cache: npm
 
       - name: Install dependencies
@@ -38,7 +42,9 @@ jobs:
       - name: Check JS and shell syntax
         shell: bash
         run: |
-          node --check bin/cli.mjs src/*.mjs src/assets/*.js
+          for file in bin/*.mjs src/*.mjs src/assets/*.js; do
+            node --check "$file"
+          done
           sh -n install.sh
           bash -n install.sh
 
@@ -66,21 +72,27 @@ jobs:
         with:
           node-version: 22
 
-      - name: Pack current commit into local tarball
+      - name: Pack previous release and current commit
         id: pack
         shell: bash
         run: |
           pkg_dir="$RUNNER_TEMP/pkg"
           mkdir -p "$pkg_dir"
-          tgz_name="$(npm pack --pack-destination "$pkg_dir" --silent | tail -n 1)"
           pkg_ver="$(node -p 'require("./package.json").version')"
+          if [ "$pkg_ver" = "$UPGRADE_FROM_VERSION" ]; then
+            echo "Upgrade requires two different versions" >&2
+            exit 1
+          fi
+          previous_tgz="$(npm pack "kate-md-preview@$UPGRADE_FROM_VERSION" --pack-destination "$pkg_dir" --loglevel=error)"
+          tgz_name="$(npm pack --pack-destination "$pkg_dir" --loglevel=error)"
+          echo "previous_tgz=$pkg_dir/$previous_tgz" >> "$GITHUB_OUTPUT"
           echo "tgz=$pkg_dir/$tgz_name" >> "$GITHUB_OUTPUT"
           echo "version=$pkg_ver" >> "$GITHUB_OUTPUT"
 
-      - name: Run install.sh via pipe (fresh install)
+      - name: Install previous release via install.sh
         shell: sh
         env:
-          KATE_MD_PREVIEW_PACKAGE_SPEC: ${{ steps.pack.outputs.tgz }}
+          KATE_MD_PREVIEW_PACKAGE_SPEC: ${{ steps.pack.outputs.previous_tgz }}
           KATE_MD_PREVIEW_INSTALL_DIR: ${{ runner.temp }}/kmp-opt
           KATE_MD_PREVIEW_BIN_DIR: ${{ runner.temp }}/kmp-bin
           KATE_MD_PREVIEW_FORCE_PORTABLE_NODE: ${{ matrix.portable_node && '1' || '' }}
@@ -89,19 +101,34 @@ jobs:
           set -eu
           cat ./install.sh | sh
 
-      - name: Verify CLI, daemon preview, menu integration, and upgrade
+      - name: Verify upgrade, CLI, daemon preview, and menu integration
         shell: sh
         env:
           EXPECTED_VER: ${{ steps.pack.outputs.version }}
-          PKG_TGZ: ${{ steps.pack.outputs.tgz }}
-          INSTALL_DIR: ${{ runner.temp }}/kmp-opt
-          BIN_DIR: ${{ runner.temp }}/kmp-bin
+          KATE_MD_PREVIEW_PACKAGE_SPEC: ${{ steps.pack.outputs.tgz }}
+          KATE_MD_PREVIEW_INSTALL_DIR: ${{ runner.temp }}/kmp-opt
+          KATE_MD_PREVIEW_BIN_DIR: ${{ runner.temp }}/kmp-bin
+          KATE_MD_PREVIEW_FORCE_PORTABLE_NODE: ${{ matrix.portable_node && '1' || '' }}
           PORTABLE_NODE: ${{ matrix.portable_node }}
           RUNNER_OS_NAME: ${{ runner.os }}
+          NO_COLOR: "1"
         run: |
           set -eu
+          INSTALL_DIR="$KATE_MD_PREVIEW_INSTALL_DIR"
+          BIN_DIR="$KATE_MD_PREVIEW_BIN_DIR"
 
-          # 1. Verify portable runtime isolation when portable_node=true
+          # Upgrade in place and verify the same shims switch releases.
+          for shim in md-preview kate-md-preview; do
+            got="$("$BIN_DIR/$shim" --version)"
+            [ "$got" = "$UPGRADE_FROM_VERSION" ] || { echo "$shim before upgrade: $got != $UPGRADE_FROM_VERSION" >&2; exit 1; }
+          done
+          cat ./install.sh | sh
+          for shim in md-preview kate-md-preview; do
+            got="$("$BIN_DIR/$shim" --version)"
+            [ "$got" = "$EXPECTED_VER" ] || { echo "$shim after upgrade: $got != $EXPECTED_VER" >&2; exit 1; }
+          done
+
+          # Verify portable runtime isolation when portable_node=true.
           if [ "$PORTABLE_NODE" = "true" ]; then
             found_node=0
             for cand in "$INSTALL_DIR"/runtime/node/release/bin/node "$INSTALL_DIR"/runtime/node.*/release/bin/node "$INSTALL_DIR"/runtime/node/bin/node; do
@@ -116,13 +143,7 @@ jobs:
             fi
           fi
 
-          # 2. Verify both CLI shims report the exact packed version
-          got_md="$("$BIN_DIR/md-preview" --version)"
-          got_kate="$("$BIN_DIR/kate-md-preview" --version)"
-          [ "$got_md" = "$EXPECTED_VER" ] || { echo "md-preview version mismatch: $got_md != $EXPECTED_VER" >&2; exit 1; }
-          [ "$got_kate" = "$EXPECTED_VER" ] || { echo "kate-md-preview version mismatch: $got_kate != $EXPECTED_VER" >&2; exit 1; }
-
-          # 3. Verify live preview server end-to-end
+          # Verify live preview and daemon lifecycle end-to-end.
           doc_dir="$RUNNER_TEMP/kmp-doc"
           mkdir -p "$doc_dir"
           printf '# CI Preview Smoke\n\nHello from %s.\n' "$RUNNER_OS_NAME" > "$doc_dir/README.md"
@@ -138,10 +159,21 @@ jobs:
           grep -qi '^content-security-policy:.*script-src' "$headers_file"
           grep -q 'CI Preview Smoke' "$body_file"
 
-          "$BIN_DIR/md-preview" --status | grep -q 'Running'
+          health_url="${preview_url%%/s/*}/health"
+          curl -fsS --max-time 2 "$health_url" -o /dev/null
+          status_out="$("$BIN_DIR/md-preview" --status)"
+          printf '%s\n' "$status_out" | grep -Fq 'Running (pid='
           "$BIN_DIR/md-preview" --stop
+          # curl exits with code 7 once the daemon stops accepting connections.
+          for attempt in 1 2 3 4 5; do
+            health_exit=0
+            curl -s --max-time 2 "$health_url" -o /dev/null || health_exit=$?
+            [ "$health_exit" -ne 7 ] || break
+            sleep 1
+          done
+          [ "$health_exit" -eq 7 ] || { echo "Daemon still reachable at $health_url after --stop" >&2; exit 1; }
 
-          # 4. Verify OS-specific right-click menu registration (and no automatic Kate install)
+          # Verify OS-specific right-click menu registration.
           if [ "$RUNNER_OS_NAME" = "Linux" ]; then
             data_root="${XDG_DATA_HOME:-$HOME/.local/share}"
             cfg_root="${XDG_CONFIG_HOME:-$HOME/.config}"
@@ -154,16 +186,7 @@ jobs:
             codesign --verify --strict "$app_bundle"
           fi
 
-          # 5. Verify idempotent in-place upgrade via pipe
-          KATE_MD_PREVIEW_PACKAGE_SPEC="$PKG_TGZ" \
-            KATE_MD_PREVIEW_INSTALL_DIR="$INSTALL_DIR" \
-            KATE_MD_PREVIEW_BIN_DIR="$BIN_DIR" \
-            KATE_MD_PREVIEW_FORCE_PORTABLE_NODE="$( [ "$PORTABLE_NODE" = "true" ] && printf '1' || printf '' )" \
-            NO_COLOR="1" \
-            sh -c 'cat ./install.sh | sh'
-          [ "$("$BIN_DIR/md-preview" --version)" = "$EXPECTED_VER" ]
-
-          # 6. Verify clean menu uninstall
+          # Verify clean menu uninstall.
           "$BIN_DIR/md-preview" uninstall-menu
           if [ "$RUNNER_OS_NAME" = "Linux" ]; then
             data_root="${XDG_DATA_HOME:-$HOME/.local/share}"
@@ -174,13 +197,17 @@ jobs:
           fi
 
   install-windows:
-    name: Installer E2E (windows-latest, portable-node=${{ matrix.portable_node }})
+    name: Installer E2E (Windows, ${{ matrix.shell }}, portable-node=${{ matrix.portable_node }})
     runs-on: windows-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         portable_node: [false, true]
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -190,22 +217,27 @@ jobs:
         with:
           node-version: 22
 
-      - name: Pack current commit into local tarball
+      - name: Pack previous release and current commit
         id: pack
-        shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
           $pkgDir = Join-Path $env:RUNNER_TEMP "pkg"
           New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
-          $tgzName = (npm pack --pack-destination $pkgDir --silent | Select-Object -Last 1).Trim()
           $pkgVer = (node -p "require('./package.json').version").Trim()
-          Add-Content -Path $env:GITHUB_OUTPUT -Value "tgz=$(Join-Path $pkgDir $tgzName)"
-          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$pkgVer"
+          if ($pkgVer -eq $env:UPGRADE_FROM_VERSION) { throw "Upgrade requires two different versions" }
+          $previousTgz = npm pack "kate-md-preview@$env:UPGRADE_FROM_VERSION" --pack-destination $pkgDir --loglevel=error
+          if ($LASTEXITCODE -ne 0 -or -not $previousTgz) { throw "Could not pack previous release" }
+          $tgzName = npm pack --pack-destination $pkgDir --loglevel=error
+          if ($LASTEXITCODE -ne 0 -or -not $tgzName) { throw "Could not pack current commit" }
+          [IO.File]::AppendAllLines($env:GITHUB_OUTPUT, [string[]]@(
+            "previous_tgz=$(Join-Path $pkgDir $previousTgz)"
+            "tgz=$(Join-Path $pkgDir $tgzName)"
+            "version=$pkgVer"
+          ), [Text.UTF8Encoding]::new($false))
 
-      - name: Run install.ps1 via Invoke-Expression in Windows PowerShell 5.1
-        shell: powershell
+      - name: Install previous release via install.ps1
         env:
-          KATE_MD_PREVIEW_PACKAGE_SPEC: ${{ steps.pack.outputs.tgz }}
+          KATE_MD_PREVIEW_PACKAGE_SPEC: ${{ steps.pack.outputs.previous_tgz }}
           KATE_MD_PREVIEW_INSTALL_DIR: ${{ runner.temp }}\kmp-install
           KATE_MD_PREVIEW_BIN_DIR: ${{ runner.temp }}\kmp-bin
           KATE_MD_PREVIEW_FORCE_PORTABLE_NODE: ${{ matrix.portable_node && '1' || '' }}
@@ -213,20 +245,32 @@ jobs:
           $ErrorActionPreference = "Stop"
           Get-Content -Raw -LiteralPath .\install.ps1 | Invoke-Expression
 
-      - name: Verify shims, daemon preview, Windows Open With menu, upgrade, and uninstall
-        shell: powershell
+      - name: Verify upgrade, shims, daemon preview, Windows Open With menu, and uninstall
         env:
           EXPECTED_VER: ${{ steps.pack.outputs.version }}
-          PKG_TGZ: ${{ steps.pack.outputs.tgz }}
-          INSTALL_DIR: ${{ runner.temp }}\kmp-install
-          BIN_DIR: ${{ runner.temp }}\kmp-bin
+          KATE_MD_PREVIEW_PACKAGE_SPEC: ${{ steps.pack.outputs.tgz }}
+          KATE_MD_PREVIEW_INSTALL_DIR: ${{ runner.temp }}\kmp-install
+          KATE_MD_PREVIEW_BIN_DIR: ${{ runner.temp }}\kmp-bin
+          KATE_MD_PREVIEW_FORCE_PORTABLE_NODE: ${{ matrix.portable_node && '1' || '' }}
           PORTABLE_NODE: ${{ matrix.portable_node }}
+          NO_COLOR: "1"
         run: |
           $ErrorActionPreference = "Stop"
+          $mdCmd = Join-Path $env:KATE_MD_PREVIEW_BIN_DIR "md-preview.cmd"
+          $kateCmd = Join-Path $env:KATE_MD_PREVIEW_BIN_DIR "kate-md-preview.cmd"
 
-          # 1. Verify portable Node.js runtime was downloaded and extracted when portable_node=true
+          # Upgrade in place and verify the same shims switch releases.
+          foreach ($shim in @($mdCmd, $kateCmd)) {
+            $versionBefore = (& $shim --version | Select-Object -First 1).Trim()
+            if ($LASTEXITCODE -ne 0 -or $versionBefore -ne $env:UPGRADE_FROM_VERSION) {
+              throw "$shim before upgrade reported $versionBefore, expected $env:UPGRADE_FROM_VERSION"
+            }
+          }
+          Get-Content -Raw -LiteralPath .\install.ps1 | Invoke-Expression
+
+          # Verify portable Node.js runtime was downloaded and extracted when portable_node=true.
           if ($env:PORTABLE_NODE -eq "true") {
-            $runtimeRoot = Join-Path $env:INSTALL_DIR "kate-md-preview-runtimes"
+            $runtimeRoot = Join-Path $env:KATE_MD_PREVIEW_INSTALL_DIR "kate-md-preview-runtimes"
             $portableNodes = @(Get-ChildItem -LiteralPath $runtimeRoot -Directory -ErrorAction SilentlyContinue |
               ForEach-Object { Join-Path $_.FullName "node.exe" } |
               Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
@@ -235,15 +279,13 @@ jobs:
             }
           }
 
-          # 2. Verify .cmd shims and user PATH registration (both PowerShell and cmd.exe)
-          $mdCmd = Join-Path $env:BIN_DIR "md-preview.cmd"
-          $kateCmd = Join-Path $env:BIN_DIR "kate-md-preview.cmd"
+          # Verify both shims report the upgraded version and user PATH contains their directory.
           if (-not (Test-Path -LiteralPath $mdCmd -PathType Leaf)) { throw "Missing $mdCmd" }
           if (-not (Test-Path -LiteralPath $kateCmd -PathType Leaf)) { throw "Missing $kateCmd" }
 
           $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-          if (-not ($userPath -split ";" | Where-Object { $_.TrimEnd("\") -ieq $env:BIN_DIR.TrimEnd("\") })) {
-            throw "Expected $env:BIN_DIR in user PATH, got: $userPath"
+          if (-not ($userPath -split ";" | Where-Object { $_.TrimEnd("\") -ieq $env:KATE_MD_PREVIEW_BIN_DIR.TrimEnd("\") })) {
+            throw "Expected $env:KATE_MD_PREVIEW_BIN_DIR in user PATH, got: $userPath"
           }
 
           $verPs = (& $mdCmd --version | Select-Object -First 1).Trim()
@@ -259,7 +301,7 @@ jobs:
             throw "kate-md-preview.cmd version mismatch: $verKate != $env:EXPECTED_VER"
           }
 
-          # 3. Verify live preview server end-to-end
+          # Verify live preview and daemon lifecycle end-to-end.
           $docDir = Join-Path $env:RUNNER_TEMP "kmp-doc"
           New-Item -ItemType Directory -Path $docDir -Force | Out-Null
           $mdFile = Join-Path $docDir "README.md"
@@ -276,12 +318,25 @@ jobs:
             throw "Missing Content-Security-Policy header"
           }
 
+          $healthUrl = [Uri]::new([Uri]$previewUrl, "/health")
+          $health = Invoke-RestMethod -Uri $healthUrl -UseBasicParsing -TimeoutSec 2
+          if (-not $health.ok) { throw "Daemon health check failed" }
           $statusOut = (& $mdCmd --status) -join "`n"
-          if ($statusOut -notmatch "Running") { throw "Expected Running status, got: $statusOut" }
+          if ($LASTEXITCODE -ne 0 -or $statusOut -cnotmatch '\bRunning \(pid=') {
+            throw "Expected Running status, got: $statusOut"
+          }
           & $mdCmd --stop
           if ($LASTEXITCODE -ne 0) { throw "md-preview --stop failed" }
+          # curl exits with code 7 once the daemon stops accepting connections.
+          for ($attempt = 0; $attempt -lt 5; $attempt++) {
+            & curl.exe --silent --max-time 2 $healthUrl.AbsoluteUri --output NUL
+            $healthExit = $LASTEXITCODE
+            if ($healthExit -eq 7) { break }
+            Start-Sleep -Seconds 1
+          }
+          if ($healthExit -ne 7) { throw "Daemon still reachable at $healthUrl after --stop" }
 
-          # 4. Verify Windows right-click / Open With integration
+          # Verify Windows right-click / Open With integration.
           $menuDir = Join-Path $env:LOCALAPPDATA "kate-md-preview"
           $hasExe = Test-Path -LiteralPath (Join-Path $menuDir "kate-md-preview.exe") -PathType Leaf
           $hasJs = Test-Path -LiteralPath (Join-Path $menuDir "launch.js") -PathType Leaf
@@ -293,18 +348,7 @@ jobs:
             throw "Missing Explorer registry key: $shellKey"
           }
 
-          # 5. Verify idempotent in-place upgrade via Invoke-Expression
-          $env:KATE_MD_PREVIEW_PACKAGE_SPEC = $env:PKG_TGZ
-          $env:KATE_MD_PREVIEW_INSTALL_DIR = $env:INSTALL_DIR
-          $env:KATE_MD_PREVIEW_BIN_DIR = $env:BIN_DIR
-          $env:KATE_MD_PREVIEW_FORCE_PORTABLE_NODE = if ($env:PORTABLE_NODE -eq "true") { "1" } else { "" }
-          Get-Content -Raw -LiteralPath .\install.ps1 | Invoke-Expression
-          $verAfterUpgrade = (& $mdCmd --version | Select-Object -First 1).Trim()
-          if ($verAfterUpgrade -ne $env:EXPECTED_VER) {
-            throw "Version mismatch after upgrade: $verAfterUpgrade != $env:EXPECTED_VER"
-          }
-
-          # 6. Verify clean uninstall via KATE_MD_PREVIEW_UNINSTALL=1
+          # Verify clean uninstall.
           $env:KATE_MD_PREVIEW_UNINSTALL = "1"
           try {
             Get-Content -Raw -LiteralPath .\install.ps1 | Invoke-Expression
@@ -315,6 +359,6 @@ jobs:
           if (Test-Path -LiteralPath $kateCmd) { throw "Expected $kateCmd to be removed on uninstall" }
           if (Test-Path -LiteralPath $shellKey) { throw "Expected $shellKey to be removed on uninstall" }
           $userPathAfter = [Environment]::GetEnvironmentVariable("Path", "User")
-          if ($userPathAfter -split ";" | Where-Object { $_.TrimEnd("\") -ieq $env:BIN_DIR.TrimEnd("\") }) {
-            throw "Expected $env:BIN_DIR to be removed from user PATH"
+          if ($userPathAfter -split ";" | Where-Object { $_.TrimEnd("\") -ieq $env:KATE_MD_PREVIEW_BIN_DIR.TrimEnd("\") }) {
+            throw "Expected $env:KATE_MD_PREVIEW_BIN_DIR to be removed from user PATH"
           }
