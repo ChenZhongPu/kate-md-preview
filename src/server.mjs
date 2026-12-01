@@ -1496,9 +1496,7 @@ export function startServer({
           ...(statusCode === 413 ? { Connection: "close" } : {}),
         };
         res.writeHead(statusCode, headers);
-        res.end(JSON.stringify({ error: err.message }), () => {
-          if (statusCode === 413) req.destroy();
-        });
+        res.end(JSON.stringify({ error: err.message }));
       }
       return;
     }
@@ -1543,9 +1541,7 @@ export function startServer({
           ...(statusCode === 413 ? { Connection: "close" } : {}),
         };
         res.writeHead(statusCode, headers);
-        res.end(JSON.stringify({ error: err.message }), () => {
-          if (statusCode === 413) req.destroy();
-        });
+        res.end(JSON.stringify({ error: err.message }));
       }
       return;
     }

@@ -1456,6 +1456,7 @@ test("security: server blocks DNS rebinding Host, cross-origin requests, missing
       body: JSON.stringify({ file: "a".repeat(70_000) }),
     });
     assert.equal(hugeResp.status, 413);
+    assert.deepEqual(await hugeResp.json(), { error: "Payload too large" });
 
     // /kate-md-preview rejects script-breakout / protocol-relative targets
     const injectTarget = await fetch(

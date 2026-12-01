@@ -49,7 +49,24 @@ jobs:
           bash -n install.sh
 
       - name: Run test suite
+        if: runner.os != 'Windows'
         run: npm test
+
+      - name: Run Windows test suite
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          npm.cmd test -- --test-reporter=tap | Tee-Object -Variable testLog
+          $testExit = $LASTEXITCODE
+          if ($testExit -eq 0) { exit 0 }
+
+          $failures = $testLog | Select-String -Pattern '^not ok \d+ - ' -Context 0,7
+          foreach ($failure in $failures) {
+            $message = (@($failure.Line) + $failure.Context.PostContext) -join "`n"
+            $message = $message.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Output "::error::$message"
+          }
+          exit $testExit
 
       - name: Dry-run npm pack
         run: npm pack --dry-run
@@ -208,6 +225,9 @@ jobs:
     defaults:
       run:
         shell: ${{ matrix.shell }}
+    env:
+      KATE_MD_PREVIEW_FORCE_PORTABLE_NODE: ${{ matrix.portable_node && '1' || '' }}
+      NO_COLOR: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -240,20 +260,16 @@ jobs:
           KATE_MD_PREVIEW_PACKAGE_SPEC: ${{ steps.pack.outputs.previous_tgz }}
           KATE_MD_PREVIEW_INSTALL_DIR: ${{ runner.temp }}\kmp-install
           KATE_MD_PREVIEW_BIN_DIR: ${{ runner.temp }}\kmp-bin
-          KATE_MD_PREVIEW_FORCE_PORTABLE_NODE: ${{ matrix.portable_node && '1' || '' }}
         run: |
           $ErrorActionPreference = "Stop"
           Get-Content -Raw -LiteralPath .\install.ps1 | Invoke-Expression
 
-      - name: Verify upgrade, shims, daemon preview, Windows Open With menu, and uninstall
+      - name: Verify upgrade, CLI shims, and user PATH
         env:
           EXPECTED_VER: ${{ steps.pack.outputs.version }}
           KATE_MD_PREVIEW_PACKAGE_SPEC: ${{ steps.pack.outputs.tgz }}
           KATE_MD_PREVIEW_INSTALL_DIR: ${{ runner.temp }}\kmp-install
           KATE_MD_PREVIEW_BIN_DIR: ${{ runner.temp }}\kmp-bin
-          KATE_MD_PREVIEW_FORCE_PORTABLE_NODE: ${{ matrix.portable_node && '1' || '' }}
-          PORTABLE_NODE: ${{ matrix.portable_node }}
-          NO_COLOR: "1"
         run: |
           $ErrorActionPreference = "Stop"
           $mdCmd = Join-Path $env:KATE_MD_PREVIEW_BIN_DIR "md-preview.cmd"
@@ -273,7 +289,7 @@ jobs:
           Get-Content -Raw -LiteralPath .\install.ps1 | Invoke-Expression
 
           # Verify portable Node.js runtime was downloaded and extracted when portable_node=true.
-          if ($env:PORTABLE_NODE -eq "true") {
+          if ($env:KATE_MD_PREVIEW_FORCE_PORTABLE_NODE -eq "1") {
             $runtimeRoot = Join-Path $env:KATE_MD_PREVIEW_INSTALL_DIR "kate-md-preview-runtimes"
             $portableNodes = @(Get-ChildItem -LiteralPath $runtimeRoot -Directory -ErrorAction SilentlyContinue |
               ForEach-Object { Join-Path $_.FullName "node.exe" } |
@@ -294,13 +310,23 @@ jobs:
 
           Assert-ShimVersion $mdCmd $env:EXPECTED_VER
           Assert-ShimVersion $kateCmd $env:EXPECTED_VER
-          $verCmd = (& cmd.exe /d /c "`"`"$mdCmd`" --version`"" | Out-String).Trim()
-          $shimExit = $LASTEXITCODE
+          Push-Location -LiteralPath $env:KATE_MD_PREVIEW_BIN_DIR
+          try {
+            $verCmd = (& cmd.exe /d /c .\md-preview.cmd --version | Out-String).Trim()
+            $shimExit = $LASTEXITCODE
+          } finally {
+            Pop-Location
+          }
           if ($shimExit -ne 0 -or $verCmd -cne $env:EXPECTED_VER) {
             throw "md-preview.cmd via cmd.exe exited with code $shimExit and reported '$verCmd', expected '$env:EXPECTED_VER'"
           }
 
-          # Verify live preview and daemon lifecycle end-to-end.
+      - name: Verify preview rendering and daemon lifecycle
+        env:
+          KATE_MD_PREVIEW_BIN_DIR: ${{ runner.temp }}\kmp-bin
+        run: |
+          $ErrorActionPreference = "Stop"
+          $mdCmd = Join-Path $env:KATE_MD_PREVIEW_BIN_DIR "md-preview.cmd"
           $docDir = Join-Path $env:RUNNER_TEMP "kmp-doc"
           New-Item -ItemType Directory -Path $docDir -Force | Out-Null
           $mdFile = Join-Path $docDir "README.md"
@@ -328,14 +354,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "md-preview --stop failed" }
           # curl exits with code 7 once the daemon stops accepting connections.
           for ($attempt = 0; $attempt -lt 5; $attempt++) {
-            & curl.exe --silent --max-time 2 $healthUrl.AbsoluteUri --output NUL
-            $healthExit = $LASTEXITCODE
+            $probe = Start-Process -FilePath curl.exe -ArgumentList @(
+              "--silent", "--max-time", "2", "--output", "NUL", $healthUrl.AbsoluteUri
+            ) -NoNewWindow -Wait -PassThru
+            $healthExit = $probe.ExitCode
             if ($healthExit -eq 7) { break }
             Start-Sleep -Seconds 1
           }
           if ($healthExit -ne 7) { throw "Daemon still reachable at $healthUrl after --stop" }
 
-          # Verify Windows right-click / Open With integration.
+      - name: Verify Windows Open With registration
+        run: |
+          $ErrorActionPreference = "Stop"
           $menuDir = Join-Path $env:LOCALAPPDATA "kate-md-preview"
           $hasExe = Test-Path -LiteralPath (Join-Path $menuDir "kate-md-preview.exe") -PathType Leaf
           $hasJs = Test-Path -LiteralPath (Join-Path $menuDir "launch.js") -PathType Leaf
@@ -347,13 +377,17 @@ jobs:
             throw "Missing Explorer registry key: $shellKey"
           }
 
-          # Verify clean uninstall.
-          $env:KATE_MD_PREVIEW_UNINSTALL = "1"
-          try {
-            Get-Content -Raw -LiteralPath .\install.ps1 | Invoke-Expression
-          } finally {
-            Remove-Item Env:KATE_MD_PREVIEW_UNINSTALL -ErrorAction SilentlyContinue
-          }
+      - name: Verify Windows uninstall
+        env:
+          KATE_MD_PREVIEW_UNINSTALL: "1"
+          KATE_MD_PREVIEW_INSTALL_DIR: ${{ runner.temp }}\kmp-install
+          KATE_MD_PREVIEW_BIN_DIR: ${{ runner.temp }}\kmp-bin
+        run: |
+          $ErrorActionPreference = "Stop"
+          $mdCmd = Join-Path $env:KATE_MD_PREVIEW_BIN_DIR "md-preview.cmd"
+          $kateCmd = Join-Path $env:KATE_MD_PREVIEW_BIN_DIR "kate-md-preview.cmd"
+          $shellKey = "HKCU:\Software\Classes\SystemFileAssociations\.md\shell\kate-md-preview\command"
+          Get-Content -Raw -LiteralPath .\install.ps1 | Invoke-Expression
           if (Test-Path -LiteralPath $mdCmd) { throw "Expected $mdCmd to be removed on uninstall" }
           if (Test-Path -LiteralPath $kateCmd) { throw "Expected $kateCmd to be removed on uninstall" }
           if (Test-Path -LiteralPath $shellKey) { throw "Expected $shellKey to be removed on uninstall" }
