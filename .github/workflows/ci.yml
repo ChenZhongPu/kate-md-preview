@@ -352,16 +352,29 @@ jobs:
           }
           & $mdCmd --stop
           if ($LASTEXITCODE -ne 0) { throw "md-preview --stop failed" }
-          # curl exits with code 7 once the daemon stops accepting connections.
-          for ($attempt = 0; $attempt -lt 5; $attempt++) {
-            $probe = Start-Process -FilePath curl.exe -ArgumentList @(
-              "--silent", "--max-time", "2", "--output", "NUL", $healthUrl.AbsoluteUri
-            ) -NoNewWindow -Wait -PassThru
-            $healthExit = $probe.ExitCode
-            if ($healthExit -eq 7) { break }
-            Start-Sleep -Seconds 1
-          }
-          if ($healthExit -ne 7) { throw "Daemon still reachable at $healthUrl after --stop" }
+          # Probe the listener directly so proxy settings and HTTP timeouts cannot affect the result.
+          $probeWindow = [Diagnostics.Stopwatch]::StartNew()
+          do {
+            $probe = [Net.Sockets.TcpClient]::new()
+            try {
+              $connection = $probe.ConnectAsync([Net.IPAddress]::Loopback, $healthUrl.Port)
+              if (-not $connection.Wait(15000)) {
+                throw "TCP probe for $($healthUrl.Authority) timed out while waiting for a connection result"
+              }
+            } catch {
+              $failure = $_.Exception.GetBaseException()
+              if ($failure -isnot [Net.Sockets.SocketException] -or
+                  $failure.SocketErrorCode -ne [Net.Sockets.SocketError]::ConnectionRefused) {
+                throw
+              }
+              Write-Host "Daemon port $($healthUrl.Authority) refused the connection after --stop"
+              return
+            } finally {
+              $probe.Dispose()
+            }
+            Start-Sleep -Milliseconds 250
+          } while ($probeWindow.ElapsedMilliseconds -lt 5000)
+          throw "Daemon port $($healthUrl.Authority) still accepts TCP connections after --stop"
 
       - name: Verify Windows Open With registration
         run: |
