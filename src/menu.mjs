@@ -230,15 +230,16 @@ function buildMacLauncherScript({ nodePath, cliPath, useBrowser }) {
 
 function writeIdempotent(filePath, content, { dryRun, mode }) {
   const data = Buffer.isBuffer(content) ? content : Buffer.from(content);
+  const checkMode = mode != null && process.platform !== "win32";
   let status = "installed";
   if (fs.existsSync(filePath)) {
     const existing = fs.readFileSync(filePath);
-    const currentMode = mode != null ? fs.statSync(filePath).mode & 0o777 : null;
-    status = existing.equals(data) && (mode == null || currentMode === mode) ? "unchanged" : "updated";
+    const modeMatches = !checkMode || (fs.statSync(filePath).mode & 0o777) === mode;
+    status = existing.equals(data) && modeMatches ? "unchanged" : "updated";
   }
   if (!dryRun && status !== "unchanged") {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    if (mode != null) {
+    if (checkMode) {
       fs.writeFileSync(filePath, data, { mode });
       try {
         fs.chmodSync(filePath, mode);
