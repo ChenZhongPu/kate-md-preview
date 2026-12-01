@@ -77,6 +77,7 @@ Windows installs native `.cmd` launchers and adds their directory to the user PA
 - Skip OS right-click menu registration: `sh -s -- --no-menu` (or `KATE_MD_PREVIEW_NO_MENU=1`).
 - Configure the right-click menu to open in a normal browser tab: `sh -s -- --browser` (or `KATE_MD_PREVIEW_BROWSER=1`).
 - Pin a specific version or Node.js mirror: `KATE_MD_PREVIEW_VERSION=1.5.1`, `NODEJS_ORG_MIRROR=https://...`.
+- On macOS and Linux, use curl for HTTPS mirrors that redirect. The wget fallback requires a direct HTTPS download URL.
 - **Uninstall (macOS / Linux)**:
   ```bash
   md-preview --stop
@@ -92,7 +93,7 @@ Windows installs native `.cmd` launchers and adds their directory to the user PA
     Remove-Item Env:KATE_MD_PREVIEW_UNINSTALL
   }
   ```
-  Use the same directory overrides as during installation. Uninstall removes the managed launchers, releases, and PATH entry while preserving preview security settings.
+  Use the same directory overrides as during installation. Uninstall removes launchers, releases, runtimes, and PATH entries owned by that installation. It preserves preview security settings and leaves older installation files without ownership records for manual cleanup.
 
 </details>
 

@@ -2184,7 +2184,7 @@ test("standalone installers (install.sh & install.ps1) run install-menu by defau
     // Expose only required POSIX utilities so host /usr/bin/kate does not leak into detection tests
     for (const cmd of [
       "sh", "uname", "sed", "awk", "dirname", "basename", "chmod", "mv", "rm", "mkdir",
-      "cat", "cp", "ln", "env", "grep", "mktemp", "rmdir", "osacompile", "plutil", "codesign",
+      "cat", "cp", "ln", "env", "grep", "mktemp", "rmdir", "ps", "osacompile", "plutil", "codesign",
     ]) {
       for (const dir of ["/usr/bin", "/bin"]) {
         const candidate = path.join(dir, cmd);
@@ -2238,8 +2238,21 @@ test("standalone installers (install.sh & install.ps1) run install-menu by defau
     assert.equal(fs.readFileSync(launcher, "utf8"), "#!/bin/sh\ntrue\n");
     fs.unlinkSync(launcher);
 
+    const lockPrefix = path.join(binDir, ".kate-md-preview-install.lock");
+    const liveLock = `${lockPrefix}.${process.pid}`;
+    fs.mkdirSync(liveLock);
+    const locked = spawnSync("sh", [shPath, "--no-menu"], { env: baseEnv, encoding: "utf8" });
+    assert.equal(locked.status, 1);
+    assert.match(locked.stderr, /Installer lock already exists/);
+    fs.rmdirSync(liveLock);
+    const exited = spawnSync(process.execPath, ["-e", ""]);
+    assert.equal(exited.status, 0);
+    const staleLock = `${lockPrefix}.${exited.pid}`;
+    fs.mkdirSync(staleLock);
+
     // 1. Default run without Kate installed: installs CLI + runs install-menu, no Kate hint, no Kate tools
     const out1 = execFileSync("sh", [shPath], { env: baseEnv, encoding: "utf8" });
+    assert.equal(fs.existsSync(staleLock), false);
     assert.ok(fs.existsSync(path.join(binDir, "md-preview")));
     assert.ok(fs.existsSync(path.join(binDir, "kate-md-preview")));
     assert.equal(
@@ -2281,6 +2294,16 @@ test("standalone installers (install.sh & install.ps1) run install-menu by defau
       encoding: "utf8",
     });
     assert.equal(fs.existsSync(path.join(xdgDataNoMenu, "applications", "kate-md-preview-open.desktop")), false);
+
+    const releaseRoot = path.join(installDir, "releases");
+    const legacyRelease = path.join(releaseRoot, "release.legacy");
+    fs.mkdirSync(legacyRelease);
+    const menu = path.join(xdgData, "applications", "kate-md-preview-open.desktop");
+    const menuRelease = fs.existsSync(menu) ? fs.readFileSync(menu, "utf8").match(/\/releases\/(release\.\w+)\//)?.[1] : null;
+    execFileSync("sh", [shPath, "--no-menu"], { env: baseEnv, encoding: "utf8" });
+    assert.ok(fs.existsSync(legacyRelease));
+    if (menuRelease) assert.ok(fs.existsSync(path.join(releaseRoot, menuRelease)));
+    assert.ok(fs.readdirSync(releaseRoot).length <= 4, "keep current, previous, old menu target, and unowned release");
 
     execFileSync("sh", [shPath, "--no-menu"], {
       cwd: tmpRoot,
@@ -2381,9 +2404,28 @@ test("Windows installer migrates owned shims, preserves upgrades, and uninstalls
   });
   assert.equal(version.trim(), "fixture-version");
 
-  execFileSync(powershell, installerArgs, {
+  for (let upgrade = 0; upgrade < 2; upgrade += 1) {
+    execFileSync(powershell, installerArgs, { cwd: tmpDir, env, encoding: "utf8" });
+  }
+  const releases = path.join(tmpDir, "relative install", "kate-md-preview-releases");
+  const owned = fs.readdirSync(releases);
+  assert.equal(owned.length, 2);
+  const siblingEnv = { ...env, KATE_MD_PREVIEW_BIN_DIR: "other bin" };
+  execFileSync(powershell, installerArgs, { cwd: tmpDir, env: siblingEnv, encoding: "utf8" });
+  const siblingLauncher = path.join(tmpDir, "other bin", "md-preview.cmd");
+  for (const release of owned) {
+    fs.writeFileSync(path.join(releases, release, "node_modules", "kate-md-preview", "bin", "cli.mjs"), "process.exitCode = 9;");
+  }
+  const uninstall = execFileSync(powershell, installerArgs, {
     cwd: tmpDir, env: { ...env, KATE_MD_PREVIEW_UNINSTALL: "1" }, encoding: "utf8",
   });
+  assert.match(uninstall, /Could not stop the preview daemon/);
   assert.equal(fs.existsSync(launcher), false);
+  assert.equal(fs.readdirSync(releases).length, 1);
+  assert.ok(fs.existsSync(siblingLauncher));
+  const siblingVersion = execFileSync(powershell, ["-NoProfile", "-Command", "md-preview --version"], {
+    cwd: workingDir, env: { ...env, PATH: `${path.dirname(siblingLauncher)};${env.PATH}` }, encoding: "utf8",
+  });
+  assert.equal(siblingVersion.trim(), "fixture-version");
   assert.ok(fs.existsSync(path.join(trustDir, "fixture.json")));
 });

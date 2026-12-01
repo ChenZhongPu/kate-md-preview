@@ -132,7 +132,7 @@ cleanup() {
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
   fi
-  if [ -n "$INSTALL_LOCK" ]; then rmdir "$INSTALL_LOCK"; fi
+  if [ -n "$INSTALL_LOCK" ]; then rmdir "$INSTALL_LOCK" || :; fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -140,6 +140,28 @@ trap 'exit 143' TERM
 
 need_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
+}
+
+acquire_install_lock() {
+  lock_prefix="$BIN_DIR/.kate-md-preview-install.lock"
+  if [ -e "$lock_prefix" ] || [ -L "$lock_prefix" ]; then
+    die "Legacy installer lock exists: $lock_prefix. Remove it only after checking that no installer is running."
+  fi
+  own_lock="$lock_prefix.$$"
+  mkdir "$own_lock" 2>/dev/null || die "Could not acquire installer lock: $own_lock"
+  INSTALL_LOCK="$own_lock"
+  # Publish our PID before checking contenders. A concurrent installer is
+  # either already visible here or will see our lock in its own scan.
+  for other_lock in "$lock_prefix".*; do
+    [ "$other_lock" != "$own_lock" ] && [ -d "$other_lock" ] || continue
+    lock_pid=${other_lock##*.}
+    case "$lock_pid" in ''|0|*[!0-9]*) continue ;; esac
+    if kill -0 "$lock_pid" 2>/dev/null || ! command -v ps >/dev/null 2>&1 ||
+      ps -p "$lock_pid" -o pid= >/dev/null 2>&1; then
+      die "Installer lock already exists: $other_lock"
+    fi
+    rmdir "$other_lock" 2>/dev/null || :
+  done
 }
 
 download_file() {
@@ -150,12 +172,11 @@ download_file() {
     *) die "Refusing non-HTTPS download URL: $dl_url" ;;
   esac
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 180 "$dl_url" -o "$dl_out"
-  elif command -v wget >/dev/null 2>&1; then
-    # Plain POSIX/BusyBox-compatible wget flags (HTTPS already enforced above)
-    wget -q -T 20 -t 2 -O "$dl_out" "$dl_url"
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 180 "$dl_url" -o "$dl_out"
+  elif command -v wget >/dev/null 2>&1 && wget --help 2>&1 | grep -q -- '--max-redirect'; then
+    wget --max-redirect=0 -q -T 20 -t 2 -O "$dl_out" "$dl_url"
   else
-    die "Neither curl nor wget is available to download files."
+    die "Install curl or wget with --max-redirect support to download portable Node.js."
   fi
 }
 
@@ -279,7 +300,13 @@ install_portable_node() {
   download_file "$shasums_url" "$shasums_file"
 
   target_suffix="-${OS}-${ARCH}.tar.gz"
-  entry=$(awk -v suffix="$target_suffix" '{ gsub(/\r$/, ""); if (index($2, suffix) && substr($2, length($2) - length(suffix) + 1) == suffix) { print $1 " " $2; exit } }' "$shasums_file")
+  entry=$(awk -v suffix="$target_suffix" '
+    length($1) == 64 && $1 ~ /^[[:xdigit:]]+$/ {
+      gsub(/\r$/, "", $2)
+      if ($2 ~ /^node-v[0-9.]+-/ && $2 !~ /[^a-zA-Z0-9.-]/ &&
+          substr($2, length($2) - length(suffix) + 1) == suffix) { print tolower($1) " " $2; exit }
+    }
+  ' "$shasums_file")
   if [ -z "$entry" ]; then
     die "Could not find Node.js archive matching *${target_suffix} in ${shasums_url}"
   fi
@@ -381,6 +408,37 @@ check_shim() {
   die "Refusing to replace an existing command: $shim_path"
 }
 
+prune_releases() {
+  [ ! -L "$INSTALL_DIR/releases" ] || return 0
+  data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
+  config_dir="${XDG_CONFIG_HOME:-$HOME/.config}"
+  for old_release in "$INSTALL_DIR"/releases/release.??????; do
+    [ "$old_release" != "$app_dir" ] && [ -d "$old_release" ] && [ ! -L "$old_release" ] || continue
+    [ -f "$old_release/.kate-md-preview-bin" ] &&
+      [ "$(cat "$old_release/.kate-md-preview-bin")" = "$BIN_DIR" ] || continue
+    # The previous launchers and current desktop integrations can still use a release.
+    referenced=0
+    for reference in \
+      "$BIN_DIR"/.kate-md-preview-shims.*/md-preview.old \
+      "$BIN_DIR"/.kate-md-preview-shims.*/kate-md-preview.old \
+      "$data_dir/applications/kate-md-preview-open.desktop" \
+      "$data_dir/kio/servicemenus/kate-md-preview.desktop" \
+      "$HOME/Applications/Markdown Preview.app/Contents/Resources/kate-md-preview.json" \
+      "$config_dir"/kate/externaltools/Markdown%20Preview*.ini; do
+      [ -f "$reference" ] || continue
+      ref_status=0
+      grep -Fq "/releases/${old_release##*/}/" "$reference" || ref_status=$?
+      if [ "$ref_status" != "1" ]; then
+        referenced=1
+        break
+      fi
+    done
+    if [ "$referenced" = "0" ]; then
+      rm -rf "$old_release" || warn "Could not remove old release: $old_release"
+    fi
+  done
+}
+
 print_path_hint() {
   case "${SHELL:-}" in
     */zsh)
@@ -420,11 +478,9 @@ main() {
   mkdir -p "$INSTALL_DIR" "$BIN_DIR"
   INSTALL_DIR=$(cd "$INSTALL_DIR" && pwd -P)
   BIN_DIR=$(cd "$BIN_DIR" && pwd -P)
-  case "$INSTALL_DIR" in *'
-'*) die "Install directory cannot contain a newline." ;; esac
-  lock_path="$BIN_DIR/.kate-md-preview-install.lock"
-  mkdir "$lock_path" 2>/dev/null || die "Installer lock already exists: $lock_path"
-  INSTALL_LOCK="$lock_path"
+  case "$INSTALL_DIR$BIN_DIR" in *'
+'*) die "Installer paths cannot contain a newline." ;; esac
+  acquire_install_lock
   check_shim "$BIN_DIR/md-preview"
   check_shim "$BIN_DIR/kate-md-preview"
 
@@ -461,15 +517,23 @@ main() {
   installed_ver=$("$NODE_BIN" "$cli_path" --version)
   [ -n "$installed_ver" ] || die "Could not verify the installed CLI."
 
-  if [ -x "$BIN_DIR/md-preview" ]; then
-    "$BIN_DIR/md-preview" --stop >/dev/null 2>&1 || warn "The running preview daemon could not be stopped."
-  fi
+  daemon_stopped=1
+  for shim in md-preview kate-md-preview; do
+    if [ -x "$BIN_DIR/$shim" ]; then
+      if ! "$BIN_DIR/$shim" --stop >/dev/null 2>&1; then
+        daemon_stopped=0
+        warn "The running preview daemon could not be stopped."
+      fi
+      break
+    fi
+  done
   SHIM_STAGE=$(mktemp -d "$BIN_DIR/.kate-md-preview-shims.XXXXXX")
   for shim in md-preview kate-md-preview; do
     check_shim "$BIN_DIR/$shim"
     write_wrapper "$SHIM_STAGE/$shim" "$NODE_BIN" "$cli_path"
     if [ -f "$BIN_DIR/$shim" ]; then cp -p "$BIN_DIR/$shim" "$SHIM_STAGE/$shim.old"; fi
   done
+  printf '%s\n' "$BIN_DIR" >"$app_dir/.kate-md-preview-bin"
   PUBLISHING=1
   mv -f "$SHIM_STAGE/md-preview" "$BIN_DIR/md-preview"
   mv -f "$SHIM_STAGE/kate-md-preview" "$BIN_DIR/kate-md-preview"
@@ -487,6 +551,7 @@ main() {
       "$NODE_BIN" "$cli_path" install-menu || warn "Menu registration failed. Retry with md-preview install-menu."
     fi
   fi
+  if [ "$daemon_stopped" = "1" ]; then prune_releases; fi
 
   # Optional KDE Kate hint: Linux only, when Kate is detected
   if [ "$OS" = "linux" ]; then

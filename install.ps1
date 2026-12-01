@@ -32,11 +32,13 @@ $BinDir = if ($env:KATE_MD_PREVIEW_BIN_DIR) { $env:KATE_MD_PREVIEW_BIN_DIR } els
 $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
 $BinDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BinDir)
 $ShimMarker = "@rem kate-md-preview installer: " + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($InstallDir.ToUpperInvariant()))
-$DefaultInstallDir = Join-Path $LocalAppData "kate-md-preview\install"
 $LegacyCli = Join-Path $InstallDir "app\node_modules\$PkgName\bin\cli.mjs"
 $PathRecord = Join-Path $InstallDir ".kate-md-preview-path"
 $ReleaseRoot = Join-Path $InstallDir "kate-md-preview-releases"
 $RuntimeRoot = Join-Path $InstallDir "kate-md-preview-runtimes"
+$OwnerFile = ".kate-md-preview-bin"
+$ReleasePattern = '^release\.[0-9a-f]{32}$'
+$RuntimePattern = '^node\.[0-9a-f]{32}$'
 $NodeMirror = if ($env:NODEJS_ORG_MIRROR) { $env:NODEJS_ORG_MIRROR.TrimEnd("/") } else { "https://nodejs.org/dist" }
 $NodeRelease = if ($env:KATE_MD_PREVIEW_NODE_VERSION) { $env:KATE_MD_PREVIEW_NODE_VERSION } else { "latest-v22.x" }
 $NoMenu = ($env:KATE_MD_PREVIEW_NO_MENU -eq "1")
@@ -115,11 +117,31 @@ function Find-NpmForNode([string]$NodeExe) {
 }
 
 function Invoke-WebDownload([string]$Url, [string]$OutFile) {
-  if (-not $Url.StartsWith("https://", [System.StringComparison]::OrdinalIgnoreCase)) {
-    throw "Refusing non-HTTPS download URL: $Url"
+  $uri = [Uri]::new($Url, [UriKind]::Absolute)
+  for ($redirects = 0; $redirects -le 5; $redirects++) {
+    if ($uri.Scheme -ne "https") { throw "Refusing non-HTTPS download URL: $uri" }
+    $request = [Net.WebRequest]::CreateHttp($uri)
+    $request.AllowAutoRedirect = $false
+    $request.Timeout = 180000
+    $request.ReadWriteTimeout = 180000
+    $response = $request.GetResponse()
+    try {
+      $status = [int]$response.StatusCode
+      if ($status -in @(301, 302, 303, 307, 308)) {
+        $location = $response.Headers["Location"]
+        if (-not $location) { throw "Download redirect did not specify a destination: $uri" }
+        $uri = [Uri]::new($uri, $location)
+        continue
+      }
+      if ($status -ne 200) { throw "Unexpected download status $status for $uri" }
+      $output = [IO.File]::Create($OutFile)
+      try { $response.GetResponseStream().CopyTo($output) } finally { $output.Dispose() }
+      return
+    } finally {
+      $response.Dispose()
+    }
   }
-  # PowerShell 5.1 requires -UseBasicParsing; PowerShell 7+ ignores it cleanly
-  Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -TimeoutSec 180
+  throw "Too many download redirects for $Url"
 }
 
 function Install-PortableNode([string]$Arch) {
@@ -132,7 +154,7 @@ function Install-PortableNode([string]$Arch) {
     Invoke-WebDownload -Url $shasumsUrl -OutFile $shasumsPath
 
     $suffix = "-win-$Arch.zip"
-    $matchLine = Get-Content -LiteralPath $shasumsPath | Where-Object { $_.Trim() -match ("^([0-9a-fA-F]{64})\s+(\S+" + [Regex]::Escape($suffix) + ")$") } | Select-Object -First 1
+    $matchLine = Get-Content -LiteralPath $shasumsPath | Where-Object { $_.Trim() -match ("^[0-9a-fA-F]{64}\s+node-v[0-9.]+[a-zA-Z0-9.-]*" + [Regex]::Escape($suffix) + "$") } | Select-Object -First 1
     if (-not $matchLine) {
       throw "Could not find Node.js archive matching *$suffix in $shasumsUrl"
     }
@@ -162,6 +184,7 @@ function Install-PortableNode([string]$Arch) {
     if (-not (Test-NodeUsable $candidateNode) -or -not (Test-Path -LiteralPath $candidateNpm -PathType Leaf)) {
       throw "Downloaded Node.js cannot run on this system or the archive is missing npm."
     }
+    [IO.File]::WriteAllText((Join-Path $extractedRoot.FullName $OwnerFile), $BinDir)
     New-Item -ItemType Directory -Path $runtimeParent -Force | Out-Null
     Move-Item -LiteralPath $extractedRoot.FullName -Destination $runtimeDir
 
@@ -184,6 +207,8 @@ function Resolve-Runtime([string]$Arch) {
   }
   foreach ($candidate in $candidates) {
     if (-not $candidate) { continue }
+    $owner = Join-Path $candidate $OwnerFile
+    if ((Test-Path -LiteralPath $owner) -and [IO.File]::ReadAllText($owner) -ne $BinDir) { continue }
     $managedNode = Join-Path $candidate "node.exe"
     $managedNpm = Join-Path $candidate "npm.cmd"
     if ((Test-NodeUsable $managedNode) -and (Test-Path -LiteralPath $managedNpm -PathType Leaf)) {
@@ -289,20 +314,21 @@ function Publish-WindowsShims([string]$StageDir) {
       $target = Join-Path $BinDir $filename
       $staged = Join-Path $StageDir $filename
       $backup = Join-Path $StageDir "$filename.old"
-      if (Test-Path -LiteralPath $target) {
+      $hadTarget = Test-Path -LiteralPath $target
+      $changes += @{ Target = $target; Backup = $backup; HadTarget = $hadTarget; Staged = $staged }
+      if ($hadTarget) {
         [IO.File]::Replace($staged, $target, $backup)
       } else {
         [IO.File]::Move($staged, $target)
       }
-      $changes += @{ Target = $target; Backup = $backup }
     }
     foreach ($name in @("md-preview", "kate-md-preview")) {
       $filename = "$name.ps1"
       $target = Join-Path $BinDir $filename
       if (Test-Path -LiteralPath $target) {
         $backup = Join-Path $StageDir "$filename.old"
+        $changes += @{ Target = $target; Backup = $backup; HadTarget = $true }
         [IO.File]::Move($target, $backup)
-        $changes += @{ Target = $target; Backup = $backup }
       }
     }
   } catch {
@@ -312,7 +338,9 @@ function Publish-WindowsShims([string]$StageDir) {
       try {
         if (Test-Path -LiteralPath $change.Backup) {
           [IO.File]::Copy($change.Backup, $change.Target, $true)
-        } elseif (Test-Path -LiteralPath $change.Target) {
+        } elseif ($change.HadTarget) {
+          if (-not (Test-Path -LiteralPath $change.Target -PathType Leaf)) { $rollbackFailed = $true }
+        } elseif (-not (Test-Path -LiteralPath $change.Staged) -and (Test-OwnedShim $change.Target)) {
           [IO.File]::Delete($change.Target)
         }
       } catch {
@@ -327,10 +355,7 @@ function Publish-WindowsShims([string]$StageDir) {
 function Add-UserPathEntry([string]$Entry) {
   $normalized = $Entry.TrimEnd("\")
   $currentUserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-  $parts = @()
-  if ($currentUserPath) {
-    $parts = $currentUserPath -split ";" | Where-Object { $_ -and $_.Trim() -ne "" }
-  }
+  $parts = @($currentUserPath -split ";" | Where-Object { $_ -and $_.Trim() -ne "" })
   $exists = $false
   foreach ($p in $parts) {
     if ($p.TrimEnd("\").Equals($normalized, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -339,7 +364,7 @@ function Add-UserPathEntry([string]$Entry) {
     }
   }
   if (-not $exists) {
-    $nextPath = if ($parts.Count -gt 0) { ($parts + $Entry) -join ";" } else { $Entry }
+    $nextPath = ($parts + $Entry) -join ";"
     [Environment]::SetEnvironmentVariable("Path", $nextPath, "User")
     [IO.File]::AppendAllLines($PathRecord, [string[]]@($Entry))
     Write-Ok "Added $Entry to your user PATH"
@@ -349,7 +374,7 @@ function Add-UserPathEntry([string]$Entry) {
   }
 }
 
-function Invoke-InstalledCommand([string]$Command) {
+function Invoke-InstalledCommand([string]$Command, [switch]$Required) {
   foreach ($name in @("md-preview", "kate-md-preview")) {
     $launcher = Join-Path $BinDir "$name.cmd"
     if (Test-OwnedShim $launcher) {
@@ -359,13 +384,14 @@ function Invoke-InstalledCommand([string]$Command) {
       return
     }
   }
+  if ($Required) { throw "No managed launcher was found" }
 }
 
-function Remove-UserPathEntry {
+function Remove-UserPathEntry([bool]$HasManagedLauncher) {
   $entry = $BinDir.TrimEnd("\")
   $recorded = (Test-Path -LiteralPath $PathRecord -PathType Leaf) -and
     ([IO.File]::ReadAllLines($PathRecord) -contains $BinDir)
-  $legacy = $BinDir -eq $DefaultBinDir -and (Test-Path -LiteralPath $LegacyCli -PathType Leaf)
+  $legacy = $HasManagedLauncher -and $BinDir -eq $DefaultBinDir -and (Test-Path -LiteralPath $LegacyCli -PathType Leaf)
   if (-not ($recorded -or $legacy)) { return }
 
   $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -386,41 +412,96 @@ function Remove-UserPathEntry {
   }
 }
 
-function Uninstall-Preview {
-  Invoke-InstalledCommand "--stop"
-  Invoke-InstalledCommand "uninstall-menu"
-  Remove-UserPathEntry
+function Get-OwnedDirectories([string]$Root, [string]$Pattern) {
+  $rootEntry = Get-Item -LiteralPath $Root -ErrorAction SilentlyContinue
+  if (-not $rootEntry -or -not $rootEntry.PSIsContainer -or ($rootEntry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+  foreach ($directory in (Get-ChildItem -LiteralPath $Root -Directory)) {
+    if ($directory.Name -notmatch $Pattern -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+    $owner = Join-Path $directory.FullName $OwnerFile
+    if ((Test-Path -LiteralPath $owner -PathType Leaf) -and [IO.File]::ReadAllText($owner) -eq $BinDir) {
+      $directory
+    }
+  }
+}
 
-  foreach ($name in @("md-preview", "kate-md-preview")) {
+function Get-MenuContents {
+  $menuDir = Join-Path $LocalAppData $PkgName
+  if ((Test-Path -LiteralPath (Join-Path $menuDir "kate-md-preview.exe") -PathType Leaf) -and
+      -not (Test-Path -LiteralPath (Join-Path $menuDir "launcher.json") -PathType Leaf)) {
+    throw "Explorer launcher metadata is missing"
+  }
+  foreach ($name in @("launcher.json", "launch.js", "launch.vbs")) {
+    $file = Join-Path $menuDir $name
+    if (Test-Path -LiteralPath $file -PathType Leaf) { [IO.File]::ReadAllText($file) }
+  }
+}
+
+function Remove-ManagedDirectory([string]$Directory) {
+  try { Remove-Item -LiteralPath $Directory -Recurse -Force } catch {
+    Write-Warn "Could not remove $Directory : $($_.Exception.Message)"
+  }
+}
+
+function Remove-OldReleases([string]$CurrentRelease) {
+  $references = @(Get-MenuContents)
+  foreach ($stage in (Get-ChildItem -LiteralPath $BinDir -Directory -Force -Filter ".kate-md-preview-shims.*")) {
+    if ($stage.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+    foreach ($backup in (Get-ChildItem -LiteralPath $stage.FullName -File -Filter "*.old")) {
+      $references += [IO.File]::ReadAllText($backup.FullName)
+    }
+  }
+  foreach ($release in (Get-OwnedDirectories $ReleaseRoot $ReleasePattern)) {
+    if ($release.FullName -ne $CurrentRelease -and -not ($references -like "*$($release.Name)*")) {
+      Remove-ManagedDirectory $release.FullName
+    }
+  }
+}
+
+function Uninstall-OwnedMenu($Launchers, $OwnedReleases) {
+  $menu = @(Get-MenuContents)
+  if (-not $menu.Count) { return }
+  $knownTargets = @($OwnedReleases | ForEach-Object { $_.Name })
+  foreach ($launcher in $Launchers) {
+    $text = [IO.File]::ReadAllText($launcher)
+    $knownTargets += @([Regex]::Matches($text, 'release\.[a-fA-F0-9]{32}') | ForEach-Object { $_.Value })
+    if ($text.IndexOf($LegacyCli, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+      $knownTargets += @($LegacyCli, $LegacyCli.Replace("\", "\\"))
+    }
+  }
+  $foreignMenu = @($menu | Where-Object {
+    $content = $_
+    -not ($knownTargets | Where-Object { $content.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+  })
+  if ($foreignMenu.Count) {
+    Write-Warn "Kept Explorer menu registrations with unverified ownership."
+  } else {
+    Invoke-InstalledCommand "uninstall-menu" -Required
+  }
+}
+
+function Uninstall-Preview {
+  $ownedReleases = @(Get-OwnedDirectories $ReleaseRoot $ReleasePattern)
+  $launchers = @(foreach ($name in @("md-preview", "kate-md-preview")) {
     foreach ($extension in @("cmd", "ps1")) {
       $target = Join-Path $BinDir "$name.$extension"
-      if (Test-OwnedShim $target) { [IO.File]::Delete($target) }
+      if (Test-OwnedShim $target) { $target }
     }
+  })
+  if ($launchers.Count) {
+    try { Invoke-InstalledCommand "--stop" -Required } catch { Write-Warn "Could not stop the preview daemon: $($_.Exception.Message)" }
   }
-  foreach ($item in @(
-    @{ Root = $ReleaseRoot; Match = '^release\.[0-9a-f]{32}$' },
-    @{ Root = $RuntimeRoot; Match = '^node\.[0-9a-f]{32}$' }
-  )) {
-    $rootEntry = Get-Item -LiteralPath $item.Root -ErrorAction SilentlyContinue
-    if (-not $rootEntry -or -not $rootEntry.PSIsContainer -or ($rootEntry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-      continue
-    }
-    foreach ($directory in (Get-ChildItem -LiteralPath $item.Root -Directory)) {
-      if ($directory.Name -match $item.Match -and -not ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        Remove-Item -LiteralPath $directory.FullName -Recurse -Force
-      }
-    }
+  try { Uninstall-OwnedMenu $launchers $ownedReleases } catch {
+    Write-Warn "Could not unregister the Explorer menu: $($_.Exception.Message)"
   }
-  # The legacy installer used these generic subdirectory names.
-  # Only remove the complete legacy layout at the app's dedicated default path.
-  if ($InstallDir -eq $DefaultInstallDir -and (Test-Path -LiteralPath $LegacyCli -PathType Leaf)) {
-    Remove-Item -LiteralPath (Join-Path $InstallDir "app") -Recurse -Force
-    $legacyRuntime = Join-Path $InstallDir "runtime\node"
-    if (Test-Path -LiteralPath $legacyRuntime -PathType Container) {
-      Remove-Item -LiteralPath $legacyRuntime -Recurse -Force
-    }
+  try { Remove-UserPathEntry ($launchers.Count -gt 0) } catch { Write-Warn "Could not remove the user PATH entry: $($_.Exception.Message)" }
+
+  foreach ($launcher in $launchers) {
+    try { [IO.File]::Delete($launcher) } catch { Write-Warn "Could not remove $launcher : $($_.Exception.Message)" }
   }
-  Write-Ok "Uninstalled standalone launchers and releases. Preview security settings were preserved."
+  foreach ($directory in ($ownedReleases + @(Get-OwnedDirectories $RuntimeRoot $RuntimePattern))) {
+    Remove-ManagedDirectory $directory.FullName
+  }
+  Write-Ok "Standalone cleanup finished. Preview security settings were preserved."
 }
 
 function Install-Preview {
@@ -469,9 +550,17 @@ function Install-Preview {
 
     New-Item -ItemType Directory -Path $StageDir | Out-Null
     Write-WindowsShims -TargetBinDir $StageDir -NodeExe $NodeExe -CliPath $CliPath
-    try { Invoke-InstalledCommand "--stop" } catch { Write-Warn "The running preview daemon could not be stopped." }
+    $daemonStopped = $true
+    try { Invoke-InstalledCommand "--stop" } catch {
+      $daemonStopped = $false
+      Write-Warn "The running preview daemon could not be stopped."
+    }
+    [IO.File]::WriteAllText((Join-Path $AppDir $OwnerFile), $BinDir)
     Publish-WindowsShims $StageDir
     $published = $true
+    if ($daemonStopped) {
+      try { Remove-OldReleases $AppDir } catch { Write-Warn "Could not prune old releases: $($_.Exception.Message)" }
+    }
   } catch {
     $keepFiles = $_.Exception.Data.Contains("PreserveInstallerFiles")
     if ($keepFiles) { Write-Warn "Launcher recovery was incomplete. Kept backups in $StageDir and release files in $AppDir." }
@@ -512,18 +601,24 @@ function Install-Preview {
   Write-Host "  (Open a new terminal if 'md-preview' is not yet recognized in existing shells.)"
 }
 
-New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
+New-Item -ItemType Directory -Path $BinDir, $InstallDir -Force | Out-Null
 $lockFile = Join-Path $BinDir ".kate-md-preview-install.lock"
 $installLock = [IO.FileStream]::new(
   $lockFile, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite,
   [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose
 )
+$rootLock = $null
 try {
+  $rootLock = [IO.FileStream]::new(
+    (Join-Path $InstallDir ".kate-md-preview-root.lock"), [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite,
+    [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose
+  )
   if ($env:KATE_MD_PREVIEW_UNINSTALL -eq "1") {
     Uninstall-Preview
   } else {
     Install-Preview
   }
 } finally {
+  if ($rootLock) { $rootLock.Dispose() }
   $installLock.Dispose()
 }
