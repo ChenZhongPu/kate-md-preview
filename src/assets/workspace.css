@@ -31,9 +31,9 @@ body {
 
 #tabs {
   display: flex;
-  gap: 3px;
+  gap: 2px;
   overflow: auto hidden;
-  padding: 4px 8px 0;
+  padding: 2px 6px 0;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
 }
@@ -60,20 +60,24 @@ body {
   background: transparent;
   color: inherit;
   font: inherit;
-  font-size: .85rem;
+  font-size: .75rem;
+  line-height: 1rem;
   cursor: pointer;
 }
 
-[role="tab"] {
+.tab-item [role="tab"] {
+  font-size: .6875rem;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  padding: 8px 7px 8px 12px;
+  padding: 4px 6px 4px 8px;
 }
 
+.detach-tab,
 .close-tab {
   flex: 0 0 auto;
-  width: 30px;
+  width: 24px;
+  padding: 0;
   color: var(--muted);
 }
 

@@ -190,7 +190,7 @@ Passing a directory opens its `README.md` if present. Set `KATE_MD_PREVIEW_APP=1
 <details>
 <summary>How <code>--app</code> works across browsers</summary>
 
-- **Chrome / Chromium / Edge / Brave** (Linux, macOS, Windows) use a chromeless workspace window with the background daemon. Opening more files adds tabs to the existing window for that browser. Reopening a file selects its tab. Use `Ctrl+PageUp` and `Ctrl+PageDown` to switch tabs. Each tab remembers its scroll position, and the active tab updates as the file changes.
+- **Chrome / Chromium / Edge / Brave** (Linux, macOS, Windows) use a chromeless workspace window with the background daemon. Opening more files adds tabs to the existing window for that browser. Reopening a file selects its tab. Use `Ctrl+PageUp` and `Ctrl+PageDown` to switch tabs. Click **↗** on a tab to move it to a separate window. Each tab remembers its scroll position, and the active preview updates as the file changes.
 - **Firefox** (Linux, macOS, Windows): uses a dedicated preview profile in your cache directory (`user.js` + `chrome/userChrome.css`) to hide tabs and toolbars without touching your everyday Firefox profile. On macOS and Windows, all preview windows reuse this profile; on Linux, concurrent launches use an extra preview profile if the primary one is in use.
 - **Safari** (macOS): opens a dedicated standalone Safari window via AppleScript (`osascript`), since Safari does not provide a native chromeless CLI flag.
 

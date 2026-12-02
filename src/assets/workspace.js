@@ -43,6 +43,41 @@
     } catch { /* a loading or restricted frame may not expose its position */ }
   }
 
+  function tabView(tab) {
+    const saved = positions.get(tab.path);
+    const position = saved?.targetHash === tab.hash ? saved : null;
+    const url = new URL(tab.path, window.location.origin);
+    url.hash = position?.hash ?? tab.hash ?? "";
+    return { url, position };
+  }
+
+  function detachTab(tab) {
+    rememberPosition();
+    const { url, position } = tabView(tab);
+    const popup = window.open("about:blank", "_blank", "popup");
+    if (!popup || popup.closed) {
+      setStatus("The browser blocked the new window. Allow pop-ups to move this tab.");
+      return;
+    }
+
+    try {
+      popup.opener = null;
+      if (position) {
+        try {
+          popup.sessionStorage.setItem("kmp-detached-position", JSON.stringify({
+            path: url.pathname, x: position.x, y: position.y,
+          }));
+        } catch { /* the preview can still open if storage is unavailable */ }
+      }
+      popup.location.replace(url.href);
+    } catch {
+      popup.close();
+      setStatus("Could not open the preview window.");
+      return;
+    }
+    send("close", tab.path);
+  }
+
   function cycleTab(event) {
     if (!event.ctrlKey || event.altKey || event.shiftKey || !tabs.length) return;
     const direction = event.key === "PageDown" ? 1 : event.key === "PageUp" ? -1 : 0;
@@ -65,19 +100,16 @@
     shownHash = tab?.hash;
     if (!tab) return;
 
-    const url = new URL(tab.path, window.location.origin);
-    const saved = positions.get(tab.path);
-    const restore = saved && saved.targetHash === tab.hash;
+    const { url, position } = tabView(tab);
     url.searchParams.set("workspace", workspace);
-    url.hash = restore ? saved.hash : (tab.hash || "");
     const nextFrame = document.createElement("iframe");
     nextFrame.title = tab.name;
     nextFrame.src = url.href;
     nextFrame.addEventListener("load", () => {
       if (frame !== nextFrame || !nextFrame.contentDocument) return;
       const content = nextFrame.contentWindow;
-      if (restore) {
-        content.requestAnimationFrame(() => content.scrollTo(saved.x, saved.y));
+      if (position) {
+        content.requestAnimationFrame(() => content.scrollTo(position.x, position.y));
       }
       content.addEventListener("keydown", cycleTab);
       content.document.addEventListener("click", (event) => {
@@ -132,6 +164,13 @@
           send("select", target.path);
         }
       });
+      const detach = document.createElement("button");
+      detach.type = "button";
+      detach.className = "detach-tab";
+      detach.textContent = "↗";
+      detach.title = `Move ${tab.name} to a new window`;
+      detach.setAttribute("aria-label", detach.title);
+      detach.addEventListener("click", () => detachTab(tab));
       const close = document.createElement("button");
       close.type = "button";
       close.className = "close-tab";
@@ -140,7 +179,7 @@
       close.setAttribute("aria-label", close.title);
       close.addEventListener("click", () => send("close", tab.path));
       item.classList.toggle("active", index === activeIndex);
-      item.append(button, close);
+      item.append(button, detach, close);
       tabBar.append(item);
     }
     if (activeIndex === -1) {

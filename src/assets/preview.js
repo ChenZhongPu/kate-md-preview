@@ -436,6 +436,20 @@
     Number.isFinite(savedZoom) && savedZoom >= ZOOM_MIN && savedZoom <= ZOOM_MAX ? savedZoom : 100
   );
 
+  try {
+    const positionKey = "kmp-detached-position";
+    const storedPosition = window.sessionStorage.getItem(positionKey);
+    if (storedPosition) {
+      window.sessionStorage.removeItem(positionKey);
+      const position = JSON.parse(storedPosition);
+      if (position?.path === window.location.pathname && Number.isFinite(position.x) && Number.isFinite(position.y)) {
+        window.addEventListener("load", () => {
+          requestAnimationFrame(() => window.scrollTo({ left: position.x, top: position.y, behavior: "instant" }));
+        }, { once: true });
+      }
+    }
+  } catch { /* the preview works without a saved position */ }
+
   // --- Live reload via SSE ---
   if (eventsUrl && fragmentUrl) {
     const es = new EventSource(eventsUrl);
