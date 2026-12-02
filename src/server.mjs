@@ -10,13 +10,14 @@ import { getCacheRoot } from "./browser.mjs";
 import { canonicalizePath, createTrustStore, getPathIdentity, writeFileAtomic0600 } from "./trust.mjs";
 import { isPreviewSecurityLevel, LOOPBACK_IMAGE_HOSTS, PREVIEW_SECURITY } from "./preview-security.mjs";
 import { getUserDropDirectories } from "./user-directories.mjs";
+import { createWorkspaces } from "./workspace.mjs";
 
 const require = createRequire(import.meta.url);
 const pkg = require("../package.json");
 const ASSETS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "assets");
 
 // Bump when a daemon from the same package version must no longer serve this CLI.
-export const DAEMON_PROTOCOL_VERSION = 4;
+export const DAEMON_PROTOCOL_VERSION = 5;
 
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const MAX_OPEN_BODY_BYTES = 64 * 1024;
@@ -239,6 +240,8 @@ function resolveAssets() {
     ["/favicon.ico", path.join(ASSETS_DIR, "kate-md-preview.ico")],
     ["/assets/preview.js", path.join(ASSETS_DIR, "preview.js")],
     ["/assets/redirect.js", path.join(ASSETS_DIR, "redirect.js")],
+    ["/assets/workspace.js", path.join(ASSETS_DIR, "workspace.js")],
+    ["/assets/workspace.css", path.join(ASSETS_DIR, "workspace.css")],
   ]);
   return { assetMap, katexFontsDir };
 }
@@ -262,7 +265,7 @@ const BASE_SECURITY_HEADERS = {
   "X-Frame-Options": "DENY",
 };
 
-function buildPreviewCsp(securityLevel) {
+function buildPreviewCsp(securityLevel, embedded = false) {
   const imgSources = securityLevel === PREVIEW_SECURITY.DEFAULT ? ["'self'", "data:"] : ["'self'", "https:", "data:"];
   if (securityLevel === PREVIEW_SECURITY.LOCAL_HTTP) {
     imgSources.push(...LOOPBACK_IMAGE_HOSTS.map((host) => `http://${host}:*`));
@@ -278,10 +281,33 @@ function buildPreviewCsp(securityLevel) {
     "manifest-src 'self'",
     "object-src 'none'",
     "frame-src 'none'",
-    "frame-ancestors 'none'",
+    `frame-ancestors '${embedded ? "self" : "none"}'`,
     "base-uri 'none'",
     "form-action 'none'",
   ].join("; ");
+}
+
+function buildWorkspaceHtml(id, csrfToken) {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="kmp-workspace" content="${id}">
+  <meta name="kmp-csrf" content="${csrfToken}">
+  <title>Markdown Preview</title>
+  <link rel="icon" href="/favicon.ico">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/assets/workspace.css">
+  <script src="/assets/workspace.js" defer></script>
+</head>
+<body>
+  <div id="tabs" role="tablist" aria-label="Open Markdown files"></div>
+  <main id="viewer" role="tabpanel">
+    <p id="status" role="status">Connecting to Markdown Preview…</p>
+  </main>
+</body>
+</html>`;
 }
 
 function buildRedirectCsp() {
@@ -1156,6 +1182,7 @@ export function startServer({
   const csrfToken = crypto.randomBytes(24).toString("hex");
   const sessionsById = new Map();
   const sessionIdByKey = new Map();
+  const workspaces = createWorkspaces();
   const watchers = new Map();
   const { assetMap, katexFontsDir } = resolveAssets();
   const stateFile = getStateFilePath();
@@ -1341,6 +1368,25 @@ export function startServer({
       }
     }
     return true;
+  }
+
+  function resolveWorkspaceTab(target, workspace = null) {
+    if (typeof target !== "string") return null;
+    const match = /^\/s\/([0-9a-f]{24})\/([^?#]+)$/.exec(target);
+    if (!match) return null;
+    const [, sessionId, encodedPath] = match;
+    if (workspace && !workspaces.hasSession(workspace, sessionId)) return null;
+    let resolved = resolveSessionPath(sessionId, encodedPath);
+    if (resolved?.stat?.isDirectory()) {
+      resolved = resolveSessionPath(sessionId, `${encodedPath.replace(/\/$/, "")}/README.md`);
+    }
+    if (!resolved || resolved.blocked || !resolved.stat?.isFile() || !isMarkdownFile(resolved.absPath)) return null;
+    return {
+      path: `/s/${sessionId}/${resolved.relPath.split("/").map(encodeURIComponent).join("/")}`,
+      name: path.basename(resolved.absPath),
+      folder: path.basename(path.dirname(resolved.absPath)),
+      label: [path.basename(resolved.session.rootDir), resolved.relPath].filter(Boolean).join("/"),
+    };
   }
 
   function subscribeFileWatch(sessionId, fileParam, resolved, res) {
@@ -1546,7 +1592,105 @@ export function startServer({
       return;
     }
 
+    if (req.method === "POST" && url.pathname === "/api/workspace/launch") {
+      if (!timingSafeEqualStr(req.headers["x-preview-token"], token)) {
+        res.writeHead(403, BASE_SECURITY_HEADERS).end();
+        return;
+      }
+      try {
+        const { browser, target, workspace: id, attempt } = JSON.parse(await readBodyWithLimit(req, MAX_OPEN_BODY_BYTES));
+        if (typeof attempt === "string") {
+          const workspace = workspaces.get(id);
+          if (workspace) workspaces.launchFailed(workspace, attempt);
+          res.writeHead(204, BASE_SECURITY_HEADERS).end();
+          return;
+        }
+        if (typeof browser !== "string" || !browser || browser.length > 4096) {
+          res.writeHead(400, BASE_SECURITY_HEADERS).end();
+          return;
+        }
+        const tab = resolveWorkspaceTab(target);
+        const reservation = tab ? workspaces.open(browser, tab) : null;
+        res.writeHead(200, { ...BASE_SECURITY_HEADERS, "Content-Type": "application/json", "Cache-Control": "no-store" });
+        res.end(JSON.stringify(reservation));
+      } catch {
+        res.writeHead(400, { ...BASE_SECURITY_HEADERS, Connection: "close" }).end();
+      }
+      return;
+    }
+
+    if (url.pathname === "/api/workspace/events" || url.pathname === "/api/workspace/tabs") {
+      const workspace = workspaces.get(url.searchParams.get("workspace"));
+      if (!isSameOriginBrowserRequest(req)) {
+        res.writeHead(403, BASE_SECURITY_HEADERS).end();
+        return;
+      }
+      if (!workspace) {
+        res.writeHead(404, BASE_SECURITY_HEADERS).end();
+        return;
+      }
+      if (req.method === "GET" && url.pathname.endsWith("/events")) {
+        res.writeHead(200, {
+          ...BASE_SECURITY_HEADERS,
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-store",
+          Connection: "keep-alive",
+        });
+        totalClients += 1;
+        const unsubscribe = workspaces.subscribe(workspace, res);
+        const keepalive = setInterval(() => res.write(": ping\n\n"), 25_000);
+        res.on("close", () => {
+          unsubscribe();
+          totalClients -= 1;
+          lastActivity = Date.now();
+          clearInterval(keepalive);
+        });
+        return;
+      }
+      if (req.method === "POST" && url.pathname.endsWith("/tabs")) {
+        if (!timingSafeEqualStr(req.headers["x-preview-csrf"], csrfToken)) {
+          res.writeHead(403, BASE_SECURITY_HEADERS).end();
+          return;
+        }
+        try {
+          const { action, target, hash } = JSON.parse(await readBodyWithLimit(req, MAX_OPEN_BODY_BYTES));
+          let ok = false;
+          if (action === "select") ok = workspaces.select(workspace, target);
+          if (action === "close") ok = workspaces.close(workspace, target);
+          if (action === "open") {
+            const tab = resolveWorkspaceTab(target, workspace);
+            if (tab) {
+              if (typeof hash === "string" && hash.startsWith("#")) tab.hash = hash;
+              workspaces.addTab(workspace, tab);
+              ok = true;
+            }
+          }
+          res.writeHead(ok ? 204 : 404, BASE_SECURITY_HEADERS).end();
+        } catch {
+          res.writeHead(400, { ...BASE_SECURITY_HEADERS, Connection: "close" }).end();
+        }
+        return;
+      }
+      res.writeHead(405, BASE_SECURITY_HEADERS).end();
+      return;
+    }
+
     if (req.method === "GET" && url.pathname === "/kate-md-preview") {
+      if (url.searchParams.has("workspace")) {
+        const workspace = workspaces.get(url.searchParams.get("workspace"));
+        if (!workspace || !isSameOriginBrowserRequest(req)) {
+          res.writeHead(404, BASE_SECURITY_HEADERS).end("Workspace unavailable. Reopen a Markdown file to start a workspace.");
+          return;
+        }
+        res.writeHead(200, {
+          ...BASE_SECURITY_HEADERS,
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+          "Cache-Control": "no-store",
+        });
+        res.end(buildWorkspaceHtml(workspace.id, csrfToken));
+        return;
+      }
       const target = url.searchParams.get("target") || "";
       if (!/^\/s\/[0-9a-f]+\/[^\r\n\\<>"'\s]+$/.test(target) || target.startsWith("//")) {
         res.writeHead(400, { ...BASE_SECURITY_HEADERS, "Content-Type": "text/plain; charset=utf-8" });
@@ -1705,6 +1849,12 @@ export function startServer({
     }
 
     if (req.method === "GET" && url.pathname.startsWith("/s/")) {
+      const embedded = url.searchParams.has("workspace");
+      if (embedded && (!isSameOriginBrowserRequest(req) ||
+          !workspaces.get(url.searchParams.get("workspace"))?.tabs.has(url.pathname))) {
+        res.writeHead(403, BASE_SECURITY_HEADERS).end("Workspace tab unavailable.");
+        return;
+      }
       const rest = url.pathname.slice(3);
       const slashIdx = rest.indexOf("/");
       if (slashIdx === -1) {
@@ -1775,8 +1925,9 @@ export function startServer({
           });
           res.writeHead(200, {
             ...BASE_SECURITY_HEADERS,
+            ...(embedded ? { "X-Frame-Options": "SAMEORIGIN" } : {}),
             "Content-Type": "text/html; charset=utf-8",
-            "Content-Security-Policy": buildPreviewCsp(securityLevel),
+            "Content-Security-Policy": buildPreviewCsp(securityLevel, embedded),
             "Cache-Control": "no-store",
           });
           res.end(page);

@@ -9,7 +9,7 @@ import { DAEMON_PROTOCOL_VERSION, getStateFilePath, startServer } from "../src/s
 import { createTrustStore } from "../src/trust.mjs";
 import { installKateTools, isEphemeralNpxPath, uninstallKateTools } from "../src/kate.mjs";
 import { installSystemMenu, uninstallSystemMenu } from "../src/menu.mjs";
-import { normalizeAppMode, openPreviewUrl } from "../src/browser.mjs";
+import { launchPreview, normalizeAppMode, openPreviewUrl, resolveBrowserLaunch } from "../src/browser.mjs";
 import { createFormatter, supportsColor } from "../src/terminal.mjs";
 
 const require = createRequire(import.meta.url);
@@ -33,7 +33,7 @@ function printHelp() {
     `  ${out.dim("Local GitHub-style Markdown live previewer (GFM, pele Mermaid, KaTeX)")}`,
     "",
     section("Usage"),
-    `  ${cmd("md-preview")} ${out.dim("[options]")} <file.md>`,
+    `  ${cmd("md-preview")} ${out.dim("[options]")} <file.md> [more.md ...]`,
     `  ${cmd("kate-md-preview")} install-menu ${out.dim("[--browser] [--dry-run]")}`,
     `  ${cmd("kate-md-preview")} uninstall-menu ${out.dim("[--dry-run]")}`,
     `  ${cmd("kate-md-preview")} install-kate ${out.dim("[--dry-run]")}`,
@@ -41,6 +41,7 @@ function printHelp() {
     "",
     section("Options"),
     opt("--app[=TARGET]", `Open in an app window (Chromium ${arrow} Firefox ${arrow} Safari)`),
+    `  ${"".padEnd(18)}${out.dim("Chromium app windows use a tabbed workspace with the background daemon.")}`,
     `  ${"".padEnd(18)}${out.dim("Targets: auto, chrome, chromium, edge, brave, firefox, safari")}`,
     opt("--browser", "Open in the system default browser (default)"),
     opt("--trust", "Set preview security to Allow HTTPS for the scope"),
@@ -183,6 +184,33 @@ async function ensureServer() {
   throw new Error("Timed out waiting for preview server to start");
 }
 
+async function openBackgroundPreview({ state, url, appUrl, appMode }) {
+  const launch = resolveBrowserLaunch({ url, appUrl, appMode });
+  if (launch.kind !== "chromium") return launchPreview(launch);
+
+  const requestWorkspace = (body) => fetch(`http://127.0.0.1:${state.port}/api/workspace/launch`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Preview-Token": state.token },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(3000),
+    redirect: "error",
+  });
+  const response = await requestWorkspace({ browser: launch.cmd, target: new URL(url).pathname });
+  if (!response.ok) throw new Error(`Could not open preview workspace: ${response.status}`);
+  const workspace = await response.json();
+  if (!workspace) return launchPreview(launch);
+  if (!workspace.launch) return;
+
+  const workspaceUrl = new URL("/kate-md-preview", url);
+  workspaceUrl.searchParams.set("workspace", workspace.id);
+  try {
+    await launchPreview({ ...launch, args: [`--app=${workspaceUrl}`] });
+  } catch (error) {
+    await requestWorkspace({ workspace: workspace.id, attempt: workspace.attempt }).catch(() => {});
+    throw error;
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2);
   if (args.length === 0 || args.includes("-h") || args.includes("--help")) {
@@ -295,7 +323,7 @@ async function main() {
   let showStatus = false;
   let trustFolder = false;
   let offlineMode = false;
-  let fileArg = null;
+  const fileArgs = [];
 
   for (const arg of args) {
     if (arg === "--app") appMode = "auto";
@@ -310,8 +338,8 @@ async function main() {
     else if (arg.startsWith("-")) {
       console.error(errOut.err(`Unknown option: ${errOut.bold(arg)}`));
       process.exit(1);
-    } else if (!fileArg) {
-      fileArg = arg;
+    } else {
+      fileArgs.push(arg);
     }
   }
 
@@ -349,20 +377,22 @@ async function main() {
     return;
   }
 
-  if (!fileArg) {
+  if (!fileArgs.length) {
     printHelp();
     process.exit(1);
   }
 
-  let absFile = path.resolve(fileArg);
-  if (fs.existsSync(absFile) && fs.statSync(absFile).isDirectory()) {
-    const readme = path.join(absFile, "README.md");
-    if (fs.existsSync(readme)) absFile = readme;
-  }
-  if (!fs.existsSync(absFile) || !fs.statSync(absFile).isFile()) {
-    console.error(errOut.err(`File not found: ${errOut.dim(absFile)}`));
-    process.exit(1);
-  }
+  const files = fileArgs.map((fileArg) => {
+    let absFile = path.resolve(fileArg);
+    if (fs.existsSync(absFile) && fs.statSync(absFile).isDirectory()) {
+      const readme = path.join(absFile, "README.md");
+      if (fs.existsSync(readme)) absFile = readme;
+    }
+    if (!fs.existsSync(absFile) || !fs.statSync(absFile).isFile()) {
+      throw new Error(`File not found: ${errOut.dim(absFile)}`);
+    }
+    return absFile;
+  });
 
   const printPreviewUrl = (url, { isForeground = false } = {}) => {
     if (noOpen || !process.stdout.isTTY) {
@@ -386,46 +416,48 @@ async function main() {
       trustStore: createTrustStore({ persist: true }),
       offline: offlineMode,
     });
-    if (trustFolder && !offlineMode) {
-      instance.trustFile(absFile, true);
-    }
-    const url = instance.openFile(absFile);
-    const appUrl = instance.openAppFile(absFile);
-    printPreviewUrl(url, { isForeground: true });
     process.on("SIGINT", instance.shutdown);
     process.on("SIGTERM", instance.shutdown);
-    if (!noOpen) await openPreviewUrl({ url, appUrl, appMode });
+    for (const absFile of files) {
+      if (trustFolder && !offlineMode) instance.trustFile(absFile, true);
+      const url = instance.openFile(absFile);
+      const appUrl = instance.openAppFile(absFile);
+      printPreviewUrl(url, { isForeground: true });
+      if (!noOpen) await openPreviewUrl({ url, appUrl, appMode });
+    }
     return;
   }
 
-  const { url, appUrl } = await withDaemonLock(async () => {
+  const { previews, state } = await withDaemonLock(async () => {
     const state = await ensureServer();
-    const resp = await fetch(`http://127.0.0.1:${state.port}/api/open`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Preview-Token": state.token,
-      },
-      body: JSON.stringify({
-        file: absFile,
-        ...(trustFolder && !offlineMode ? { trust: true } : {}),
-        ...(offlineMode ? { offline: true } : {}),
-      }),
-      signal: AbortSignal.timeout(3000),
-      redirect: "error",
-    });
+    const previews = [];
+    for (const file of files) {
+      const resp = await fetch(`http://127.0.0.1:${state.port}/api/open`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Preview-Token": state.token,
+        },
+        body: JSON.stringify({
+          file,
+          ...(trustFolder && !offlineMode ? { trust: true } : {}),
+          ...(offlineMode ? { offline: true } : {}),
+        }),
+        signal: AbortSignal.timeout(3000),
+        redirect: "error",
+      });
 
-    if (!resp.ok) {
-      const errText = await resp.text();
-      throw new Error(`Failed to open preview: ${resp.status} ${errText}`);
+      if (!resp.ok) {
+        const errText = await resp.text();
+        throw new Error(`Failed to open preview: ${resp.status} ${errText}`);
+      }
+      previews.push(await resp.json());
     }
-
-    return resp.json();
+    return { previews, state };
   });
-  printPreviewUrl(url);
-
-  if (!noOpen) {
-    await openPreviewUrl({ url, appUrl, appMode });
+  for (const { url, appUrl } of previews) {
+    printPreviewUrl(url);
+    if (!noOpen) await openBackgroundPreview({ state, url, appUrl, appMode });
   }
 }
 

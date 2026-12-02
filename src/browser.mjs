@@ -98,9 +98,10 @@ export function findChromiumBrowser({
   preferred = "auto",
 } = {}) {
   const filterByPreferred = (candidates) => {
-    if (!preferred || preferred === "auto" || preferred === "chromium") return candidates;
+    if (!preferred || preferred === "auto") return candidates;
     const matchers = {
       chrome: /chrome(?!ium)/i,
+      chromium: /(?:^|\/)chromium(?:-browser)?$/i,
       edge: /edge/i,
       brave: /brave/i,
     };
@@ -474,8 +475,11 @@ export function resolveLinuxDisplayEnv({
   return { ...env, ...recovered };
 }
 
-export async function openPreviewUrl({ url, appUrl, appMode }) {
-  const launch = resolveBrowserLaunch({ url, appUrl, appMode });
+export function openPreviewUrl(options) {
+  return launchPreview(resolveBrowserLaunch(options));
+}
+
+export async function launchPreview(launch) {
   if (process.platform === "win32" && launch.kind === "default") {
     await execFileAsync(launch.cmd, launch.args, { env: launch.env, windowsHide: true });
     return launch;

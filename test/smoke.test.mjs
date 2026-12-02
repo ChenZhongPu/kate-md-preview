@@ -366,6 +366,97 @@ test("live reload reconciles saves made before connection and when notifications
   }
 });
 
+test("Chromium workspace queues concurrent opens and keeps preview security per tab", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "kate-md-workspace-"));
+  const readme = path.join(root, "README.md");
+  const design = path.join(root, "Design notes.md");
+  const extra = path.join(root, "Extra.md");
+  fs.writeFileSync(readme, "# Readme");
+  fs.writeFileSync(design, "# Design notes");
+  fs.writeFileSync(extra, "# Extra");
+  const instance = await startServer({ writeState: false, idleTimeoutMs: 0 });
+  t.after(async () => {
+    instance.server.closeAllConnections();
+    await new Promise((resolve) => instance.server.close(resolve));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  instance.trustFile(readme);
+  const first = new URL(instance.openFile(readme));
+  const second = new URL(instance.openFile(design, { offline: true }));
+  const third = new URL(instance.openFile(extra));
+  const post = (url, body, headers = {}) => fetch(new URL(url, first), {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  });
+  const launchPath = "/api/workspace/launch";
+  const launchTab = (target) => post(launchPath, { target, browser: "chrome" }, { "X-Preview-Token": instance.token });
+  assert.equal((await post(launchPath, { target: first.pathname, browser: "chrome" })).status, 403);
+  const requests = await Promise.all([launchTab(first.pathname), launchTab(second.pathname)]);
+  const reservations = await Promise.all(requests.map((response) => response.json()));
+  const [{ id }] = reservations;
+  assert.ok(reservations.every((reservation) => reservation.id === id));
+  assert.equal(reservations.filter((reservation) => reservation.launch).length, 1);
+  const edge = await post(launchPath, { target: third.pathname, browser: "msedge" }, {
+    "X-Preview-Token": instance.token,
+  });
+  const edgeReservation = await edge.json();
+  assert.equal(edgeReservation.launch, true);
+  assert.notEqual(edgeReservation.id, id);
+  const app = await fetch(new URL(`/kate-md-preview?workspace=${id}`, first));
+  assert.equal(app.status, 200);
+  assert.match(await app.text(), /role="tablist"/);
+  assert.match(app.headers.get("content-security-policy"), /frame-src 'self'/);
+
+  const events = await fetch(new URL(`/api/workspace/events?workspace=${id}`, first), {
+    signal: AbortSignal.timeout(10_000),
+  });
+  const reader = events.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  async function snapshot() {
+    while (!buffer.includes("\n\n")) {
+      const { value, done } = await reader.read();
+      assert.equal(done, false);
+      buffer += decoder.decode(value, { stream: true });
+    }
+    const end = buffer.indexOf("\n\n");
+    const data = JSON.parse(buffer.slice(6, end));
+    buffer = buffer.slice(end + 2);
+    return data;
+  }
+
+  try {
+    assert.equal((await snapshot()).tabs.length, 2);
+    assert.equal((await (await launchTab(first.pathname)).json()).launch, false);
+    const selected = await snapshot();
+    assert.equal(selected.tabs.length, 2);
+    assert.equal(selected.active, first.pathname);
+
+    const view = (target, id) => fetch(new URL(`${target.pathname}?workspace=${id}`, first));
+    const trusted = await view(first, id);
+    const offline = await view(second, id);
+    const regular = await fetch(first);
+    assert.match(trusted.headers.get("content-security-policy"), /img-src 'self' https:/);
+    assert.match(offline.headers.get("content-security-policy"), /img-src 'self' data:/);
+    assert.match(await offline.text(), /data-offline-forced="true"/);
+    assert.equal(trusted.headers.get("x-frame-options"), "SAMEORIGIN");
+    assert.equal(regular.headers.get("x-frame-options"), "DENY");
+    assert.equal((await view(third, id)).status, 403);
+
+    const tabsPath = `/api/workspace/tabs?workspace=${id}`;
+    const close = { action: "close", target: first.pathname };
+    assert.equal((await post(tabsPath, close)).status, 403);
+    const csrf = { "X-Preview-Csrf": instance.csrfToken };
+    assert.equal((await post(tabsPath, close, csrf)).status, 204);
+    const remaining = await snapshot();
+    assert.equal(remaining.tabs.length, 1);
+    assert.equal(remaining.active, second.pathname);
+  } finally {
+    await reader.cancel();
+  }
+});
+
 test("concurrent CLI opens share a daemon and stop authenticates from an install path with spaces", async () => {
   const tmpRuntime = fs.mkdtempSync(path.join(os.tmpdir(), "kate-md-test-run-"));
   const tmpDocDir = fs.mkdtempSync(path.join(os.tmpdir(), "kate-md-test-cli-"));
@@ -485,6 +576,23 @@ test("browser launcher resolves Windows Edge, Firefox chromeless profile, and ma
   assert.equal(winLaunch.kind, "chromium");
   assert.equal(winLaunch.cmd, edgePath);
   assert.deepEqual(winLaunch.args, [`--app=${appUrl}`]);
+
+  const linuxBrowsers = {
+    chrome: "/usr/bin/google-chrome-stable",
+    chromium: "/usr/bin/chromium",
+    edge: "/usr/bin/microsoft-edge-stable",
+    brave: "/usr/bin/brave-browser",
+  };
+  for (const [appMode, executable] of Object.entries(linuxBrowsers)) {
+    const launch = resolveBrowserLaunch({
+      url, appUrl, appMode, platform: "linux",
+      existsSync: (candidate) => Object.values(linuxBrowsers).includes(candidate),
+      findInPath: () => null,
+    });
+    assert.equal(launch.kind, "chromium");
+    assert.equal(launch.cmd, executable);
+    assert.deepEqual(launch.args, [`--app=${appUrl}`]);
+  }
 
   const programFiles = "C:\\Program Files";
   const chromePath = path.win32.join(programFiles, "Google\\Chrome\\Application\\chrome.exe");
